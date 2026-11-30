@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     # opsional di endpoint lain untuk klien tepercaya (bebas batas request per IP).
     api_key: str | None = None
     api_rate_per_min: int = 120        # request /api/* per menit per IP (dasbor memuat ±10 sekaligus)
+    # Cache hasil endpoint data di memori proses (detik). Data berubah tiap 15–60 menit; status dan
+    # peringatan memakai batas lebih pendek (60/120 detik). 0 = cache mati.
+    api_cache_s: int = 300
 
     # Login sederhana untuk deploy publik tanpa nginx (Vercel). Kosong = terbuka.
     basic_auth_user: str = "tim"

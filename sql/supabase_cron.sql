@@ -3,8 +3,9 @@
 -- Kenapa: cron `schedule:` GitHub hanya best-effort. Nyatanya snapshot.yml (tiap jam) cuma jalan
 -- 2–3×/hari, dan alerts.yml (tiap 15 menit) tidak jalan sama sekali berjam-jam, sehingga dasbor
 -- Vercel tertinggal. pg_cron di Supabase tepat waktu; tiap tick memanggil API workflow_dispatch.
--- `schedule:` di workflow tetap ada sebagai cadangan (job idempoten, concurrency group mencegah
--- dua run bersamaan).
+-- `schedule:` GitHub tetap ada di snapshot.yml dan alerts.yml sebagai cadangan (job ringan dan
+-- idempoten). daily.yml TIDAK: job berat itu sempat jalan dua kali sehari dan ikut menghabiskan
+-- kuota Disk IO Supabase free; kalau token kedaluwarsa, jalankan manual dari tab Actions.
 --
 -- Token GitHub (fine-grained PAT, repo SIAGA-NUSA saja, izin Actions: read & write) disimpan di
 -- Supabase Vault dengan nama 'github_dispatch_token'. File ini tidak memuat token; isi lewat

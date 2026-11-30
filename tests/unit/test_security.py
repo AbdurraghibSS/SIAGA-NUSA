@@ -83,3 +83,21 @@ def test_embed_settings_read_from_env(monkeypatch):
     monkeypatch.setenv("EMBED_DIM", "1024")
     s = config.Settings()
     assert (s.embed_model, s.embed_dim) == ("BAAI/bge-m3", 1024)
+
+
+def test_endpoint_cache_reuses_result_until_ttl(monkeypatch):
+    from api import main
+    calls = []
+
+    @main.cached()
+    def data(slug: str, days: int = 30):
+        calls.append(slug)
+        return {"slug": slug}
+
+    assert data("jakarta") is data("jakarta")          # kedua kali dari cache
+    data("bogor"); data("jakarta", days=7)             # argumen beda = entri beda
+    assert calls == ["jakarta", "bogor", "jakarta"]
+    monkeypatch.setattr(main.settings, "api_cache_s", 0)
+    data("jakarta")
+    assert calls[-1] == "jakarta" and len(calls) == 4  # 0 = cache mati
+    main.clear_caches()

@@ -7,9 +7,10 @@
 # Lalu satu pencarian ke Qdrant Cloud supaya cluster free tidak disuspend karena tidak dipakai.
 name: Data harian dan Model A
 
+# Dipicu pg_cron Supabase (sql/supabase_cron.sql, 22.30 UTC). Tanpa `schedule:` GitHub: cron GitHub
+# yang telat (mis. 03.35 UTC) membuat job berat ini jalan dua kali sehari dan ikut menghabiskan
+# kuota Disk IO Supabase free (30 Nov 2026).
 on:
-  schedule:
-    - cron: "30 22 * * *"
   workflow_dispatch:
 
 concurrency:

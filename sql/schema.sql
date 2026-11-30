@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS obs_daily (
     precip_mm  REAL,
     PRIMARY KEY (location, date, dataset)
 );
+-- MAX(date) per dataset (endpoint status): PK diawali location, tidak bisa dipakai untuk ini.
+CREATE INDEX IF NOT EXISTS idx_obs_daily_dataset_date ON obs_daily (dataset, date DESC);
 
 CREATE TABLE IF NOT EXISTS forecast_archive_daily (
     location            TEXT NOT NULL REFERENCES locations(slug),
@@ -140,6 +142,8 @@ CREATE TABLE IF NOT EXISTS flood_reports (
 );
 CREATE INDEX IF NOT EXISTS idx_flood_reports_created ON flood_reports (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_flood_reports_geom ON flood_reports USING GIST (geom);
+-- Laporan yang dipakai (bukan latihan/uji): laporan terbaru & hitungan per periode di dasbor.
+CREATE INDEX IF NOT EXISTS idx_flood_reports_used ON flood_reports (created_at DESC) WHERE exclusion_reason IS NULL;
 
 CREATE TABLE IF NOT EXISTS quarantine (
     id          BIGSERIAL PRIMARY KEY,

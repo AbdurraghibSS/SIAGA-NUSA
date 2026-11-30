@@ -8,6 +8,7 @@ Pola sesi 10 & 11: model respons Pydantic, endpoint publik read-only, dan pengam
 dependency (`X-API-Key` + batas request per IP, lihat api/security.py).
 """
 
+import functools
 import json
 import logging
 import threading
@@ -91,6 +92,43 @@ if settings.basic_auth_password:
         return Response("Butuh login", status_code=401, headers={"WWW-Authenticate": 'Basic realm="SIAGA NUSA"'})
 
 
+_caches: list[dict] = []
+
+
+def cached(ttl: int | None = None):
+    """Simpan hasil endpoint di memori proses selama `ttl` detik (default API_CACHE_S; 0 = mati).
+
+    Data hanya berubah tiap 15–60 menit, jadi dasbor yang dibuka banyak orang tidak perlu menembak
+    database di setiap kunjungan. Exception tidak di-cache. Dipasang DI BAWAH @router.get supaya
+    FastAPI tetap membaca signature asli (lewat functools.wraps)."""
+    def deco(fn):
+        store: dict = {}
+        _caches.append(store)
+
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            seconds = settings.api_cache_s if ttl is None else min(ttl, settings.api_cache_s)
+            if seconds <= 0:
+                return fn(*args, **kwargs)
+            key = (args, tuple(sorted(kwargs.items())))
+            now = time.monotonic()
+            hit = store.get(key)
+            if hit and hit[0] > now:
+                return hit[1]
+            value = fn(*args, **kwargs)
+            if len(store) > 256:  # kombinasi query param tak terbatas → jangan tumbuh terus
+                store.clear()
+            store[key] = (now + seconds, value)
+            return value
+        return wrapper
+    return deco
+
+
+def clear_caches() -> None:
+    for store in _caches:
+        store.clear()
+
+
 def _window_start() -> datetime:
     return datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
 
@@ -116,8 +154,11 @@ def health() -> dict:
 
 
 def _latest_runs(conn, slug: str) -> list[datetime]:
+    """Dua run Open-Meteo terbaru (sama dengan v_hourly_runs run_rank <= 2). Langsung ke tabel: view
+    mengelompokkan SEMUA run kota itu, sedangkan ini berhenti setelah 2 nilai di indeks primer
+    (±9 blok vs ±230 blok; di Supabase free, pembacaan blok menghabiskan kuota Disk IO)."""
     return list(conn.execute(text(
-        "SELECT issued_at FROM v_hourly_runs WHERE location = :loc AND run_rank <= 2 ORDER BY run_rank"
+        "SELECT DISTINCT issued_at FROM forecast_hourly WHERE location = :loc ORDER BY issued_at DESC LIMIT 2"
     ), {"loc": slug}).scalars())
 
 
@@ -131,6 +172,7 @@ def _hours(conn, slug: str, issued_at: datetime, start: datetime) -> list[tuple[
 
 
 @router.get("/cities", response_model=list[CitySummary], tags=["Prakiraan"])
+@cached()
 def cities() -> list[CitySummary]:
     """Total hujan 24 jam ke depan per kota pilot, dari run Open-Meteo terbaru."""
     start = _window_start()
@@ -153,6 +195,7 @@ def cities() -> list[CitySummary]:
 
 
 @router.get("/forecast/{slug}", response_model=Forecast, tags=["Prakiraan"])
+@cached()
 def forecast(slug: str) -> Forecast:
     """Prakiraan per jam 24 jam ke depan: run terbaru vs sebelumnya, plus prakiraan resmi BMKG per 3 jam."""
     loc = _location(slug)
@@ -194,6 +237,7 @@ def forecast(slug: str) -> Forecast:
 
 
 @router.get("/map", response_model=WeatherMap, tags=["Prakiraan"])
+@cached()
 def weather_map() -> WeatherMap:
     """Semua kota pilot dengan hujan per jam 24 jam ke depan (untuk animasi peta), satu panggilan."""
     start = _window_start()
@@ -218,6 +262,7 @@ def weather_map() -> WeatherMap:
 
 
 @router.get("/history/{slug}", response_model=RainHistory, tags=["Prakiraan"])
+@cached()
 def history(slug: str, days: int = Query(30, ge=1, le=3650)) -> RainHistory:
     """Hujan harian ERA5 (reanalysis, tertinggal ±5 hari) dengan akumulasi 3 dan 7 hari."""
     loc = _location(slug)
@@ -232,6 +277,7 @@ def history(slug: str, days: int = Query(30, ge=1, le=3650)) -> RainHistory:
 
 
 @router.get("/floods", response_model=FloodSummary, tags=["Banjir"])
+@cached()
 def floods(days: int = Query(365, ge=1, le=3650), recent: int = Query(12, ge=0, le=100)) -> FloodSummary:
     """Laporan banjir warga Jabodetabek (PetaBencana, belum terverifikasi). Laporan latihan/uji tidak dihitung."""
     tz = "Asia/Jakarta"
@@ -365,6 +411,7 @@ def _city_risk(conn, loc, start: datetime, month: int) -> CityRisk:
 
 
 @router.get("/risk", response_model=RiskOverview, tags=["Risiko"])
+@cached()
 def risk() -> RiskOverview:
     """Indeks risiko banjir rule-based (0–100, Rendah/Sedang/Tinggi) per kota, dengan rincian komponen."""
     start = _window_start()
@@ -375,6 +422,7 @@ def risk() -> RiskOverview:
 
 
 @router.get("/river/{slug}", response_model=RiverSeries, tags=["Risiko"])
+@cached()
 def river(slug: str, days: int = Query(60, ge=7, le=3650)) -> RiverSeries:
     """Debit harian GloFAS titik sungai kota: riwayat `days` hari + prakiraan, dengan median & p90 bulan ini."""
     loc = _location(slug)
@@ -398,6 +446,7 @@ def river(slug: str, days: int = Query(60, ge=7, le=3650)) -> RiverSeries:
 
 
 @router.get("/rain-outlook", response_model=RainOutlook, tags=["Prediksi"])
+@cached()
 def rain_outlook() -> RainOutlook:
     """Model A: peluang hujan sedang ke atas (≥20 mm sehari) untuk hari prediksi terbaru, per kota."""
     tomorrow = (datetime.now(ZoneInfo("Asia/Jakarta")) + timedelta(days=1)).date()
@@ -423,6 +472,7 @@ ALERTS_STALE_MIN = 45
 
 
 @router.get("/warnings", response_model=WarningsOverview, tags=["Peringatan"])
+@cached(120)
 def warnings() -> WarningsOverview:
     """Peringatan dini cuaca BMKG (nowcast) yang masih berlaku di sekitar kota pilot, dicocokkan per poligon."""
     tz = "Asia/Jakarta"
@@ -466,6 +516,7 @@ def warnings() -> WarningsOverview:
 
 
 @router.get("/status", response_model=Status, tags=["Status"])
+@cached(60)
 def status() -> Status:
     """Kesegaran tiap sumber, job pipeline terakhir, dan isi karantina."""
     tz = "Asia/Jakarta"
@@ -604,6 +655,7 @@ def refresh(background: BackgroundTasks, full: bool = False) -> dict:
 
     jobs = ["all"] if full else ["sync", "raw", "forecasts", "rivers", "views"]
     background.add_task(run_pipeline, jobs)
+    background.add_task(clear_caches)  # data baru langsung terlihat
     return {"accepted": True, "jobs": jobs, "at": datetime.now(ZoneInfo("Asia/Jakarta")).isoformat()}
 
 
