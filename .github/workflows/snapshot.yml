@@ -33,6 +33,7 @@ jobs:
 
       - name: Siapkan worktree data-snapshots
         run: |
+          rm -rf data   # data/.gitkeep ikut di-checkout; git worktree menolak folder yang sudah berisi
           if git ls-remote --exit-code --heads origin data-snapshots >/dev/null; then
             git fetch --depth=1 origin data-snapshots
             git worktree add -B data-snapshots data FETCH_HEAD
