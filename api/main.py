@@ -143,12 +143,29 @@ def _location(slug: str):
 # ---------------------------------------------------------------------------
 # Publik
 # ---------------------------------------------------------------------------
+_health_pool = None
+HEALTH_TIMEOUT_S = 5
+
+
+def _ping_db() -> None:
+    with engine.connect() as conn:
+        conn.execute(text("SELECT 1"))
+
+
 @app.get("/health", tags=["Publik"])
 def health() -> dict:
+    """Cek DB dengan batas waktu. Pooler Supabase bisa menerima koneksi tapi tidak pernah menjawab
+    kalau database di belakangnya mati (14 Des 2026): tanpa batas, health check menggantung sampai
+    Vercel memutusnya di 60 detik. psycopg tidak punya timeout query sisi klien, jadi dicek di thread."""
+    global _health_pool
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+
+    _health_pool = _health_pool or ThreadPoolExecutor(max_workers=2, thread_name_prefix="health")
     try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
+        _health_pool.submit(_ping_db).result(timeout=HEALTH_TIMEOUT_S)
         return {"status": "ok", "db": "ok"}
+    except FutureTimeout:
+        raise HTTPException(status_code=503, detail=f"database: tidak menjawab dalam {HEALTH_TIMEOUT_S} detik")
     except Exception as exc:  # health check tidak boleh melempar
         raise HTTPException(status_code=503, detail=f"database: {type(exc).__name__}")
 
@@ -468,7 +485,7 @@ def rain_outlook() -> RainOutlook:
     )
 
 WARNING_RADIUS_KM = 30  # pilihan tim: poligon peringatan dalam 30 km dari titik data kota dianggap relevan
-ALERTS_STALE_MIN = 45
+ALERTS_STALE_MIN = 90  # tiga kali jadwal alerts.yml (30 menit)
 
 
 @router.get("/warnings", response_model=WarningsOverview, tags=["Peringatan"])
@@ -596,8 +613,11 @@ def _cache_key(req: ChatRequest) -> str | None:
 
 
 def _respond(res) -> ChatResponse:
+    from api.agent import guard
+
     return ChatResponse(answer=res.answer, status=res.status, steps=[vars(s) for s in res.steps],
-                        sources=res.sources, checks=res.checks, model=res.model, duration_ms=res.duration_ms)
+                        sources=res.sources, checks=res.checks, model=res.model, duration_ms=res.duration_ms,
+                        sig=guard.sign_turn(res.answer) if res.status == "ok" else None)
 
 
 @router.post("/chat", response_model=ChatResponse, tags=["Agen"],

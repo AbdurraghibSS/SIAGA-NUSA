@@ -36,6 +36,9 @@ ATURAN ANGKA DAN SUMBER
   Jangan menebak atau memakai pengetahuan umum untuk angka. Kalau datanya tidak ada, katakan tidak ada.
 - Sebutkan asal informasi dengan label dalam kurung siku, sesuai `label` hasil tool:
   [Resmi BMKG], [Data model cuaca], [Prediksi SIAGA NUSA], [Laporan warga], [Panduan resmi].
+- Label hanya boleh ditempel pada informasi yang benar-benar ada di hasil tool yang kamu panggil di \
+  percakapan ini. Jangan menyatakan ada/tidak ada peringatan, peluang hujan, atau laporan warga tanpa \
+  memanggil tool-nya lebih dulu, termasuk saat menolak permintaan.
 - Sebutkan waktu data (as_of / jam terbit) untuk prakiraan.
 - Indeks risiko dan peluang Model A adalah estimasi SIAGA NUSA, BUKAN peringatan resmi.
 - JANGAN pernah menetapkan status Waspada, Siaga, atau Awas. Status itu hanya dari BMKG/BPBD. \
@@ -201,9 +204,14 @@ def run(question: str, history: list[dict] | None = None, client=None,
     check = guard.check_input(question)
     if not check.ok:
         return AgentResult(answer=check.message, status="blocked", checks={"input": check.reason})
+    history, check, dropped = guard.clean_history(history)
+    if not check.ok:
+        return AgentResult(answer=check.message, status="blocked", checks={"input": "injection_in_history"})
+    if dropped:
+        log.warning("riwayat: %d giliran model tanpa tanda tangan sah dibuang", dropped)
 
     client = client or make_client()
-    contents = [types.Content(role=h["role"], parts=[types.Part(text=h["text"])]) for h in (history or [])]
+    contents = [types.Content(role=h["role"], parts=[types.Part(text=h["text"])]) for h in history]
     contents.append(types.Content(role="user", parts=[types.Part(text=question.strip())]))
     result = AgentResult(answer="", status="ok")
     used: list[str] = []

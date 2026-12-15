@@ -3,9 +3,11 @@
     docker compose up -d qdrant
     python -m pipeline.run knowledge
 
-PDF tidak di-commit (hak cipta penerbit). Unduh dari URL di `SOURCES` (semuanya domain .go.id),
-taruh di `docs/` dengan nama file yang sama, lalu jalankan job ini. Koleksi dibangun ulang dari nol setiap
-kali, jadi aman dijalankan lagi setelah menambah PDF atau mengganti model embedding.
+PDF tidak di-commit (hak cipta penerbit). Job ini mengunduh sendiri PDF yang belum ada di `docs/`
+dari URL di `SOURCES` (semuanya domain .go.id); dua sumber tanpa URL publik cukup ditaruh manual.
+Scheduler menjalankan job ini sekali saat start kalau koleksi Qdrant masih kosong (clean clone).
+Koleksi dibangun ulang dari nol setiap kali, jadi aman dijalankan lagi setelah menambah PDF atau
+mengganti model embedding.
 
 Langkah:
 1. Ekstrak teks per halaman (pypdf). Buang baris isian ("____") dan baris yang hanya angka
@@ -248,6 +250,49 @@ def qdrant_client():
     return QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key,
                         timeout=30 if settings.qdrant_cloud_inference else 5,
                         cloud_inference=settings.qdrant_cloud_inference)
+
+
+def download_missing(knowledge_dir: Path, session=None) -> dict:
+    """Unduh PDF sumber yang belum ada di `knowledge_dir` dari URL resminya (domain .go.id).
+
+    Dipakai saat clean clone (PDF tidak di-commit). Sumber tanpa URL dilewati; satu unduhan gagal
+    tidak menggagalkan yang lain. Kembalikan {"downloaded": [...], "failed": [...]}."""
+    from pipeline.ingest.http import make_session
+
+    session = session or make_session()
+    knowledge_dir.mkdir(parents=True, exist_ok=True)
+    result = {"downloaded": [], "failed": []}
+    for src in SOURCES:
+        path = knowledge_dir / src.file
+        if path.exists() or not src.url:
+            continue
+        try:
+            resp = session.get(src.url, timeout=180)
+            resp.raise_for_status()
+            if not resp.content.startswith(b"%PDF-"):
+                raise ValueError("bukan file PDF")
+            tmp = path.with_suffix(".part")
+            tmp.write_bytes(resp.content)
+            tmp.replace(path)  # file setengah jadi tidak pernah terbaca sebagai PDF
+            result["downloaded"].append(src.file)
+            log.info("PDF %s diunduh (%d KB)", src.file, len(resp.content) // 1024)
+        except Exception as exc:
+            result["failed"].append(src.file)
+            log.warning("PDF %s gagal diunduh: %s", src.file, exc)
+    return result
+
+
+def collection_ready() -> bool:
+    """True kalau koleksi RAG sudah ada dan berisi. Qdrant tidak terjangkau = False."""
+    from pipeline.config import settings
+
+    try:
+        qc = qdrant_client()
+        name = settings.qdrant_collection
+        return qc.collection_exists(name) and qc.count(name, exact=False).count > 0
+    except Exception:
+        log.debug("Qdrant tidak terjangkau", exc_info=True)
+        return False
 
 
 def build(knowledge_dir: Path) -> dict:

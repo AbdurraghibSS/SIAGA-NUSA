@@ -246,8 +246,8 @@ Bukan. Level Rendah/Sedang/Tinggi sengaja tidak memakai istilah *Waspada/Siaga/A
 | Angka | Nilai | Asal | Alasan |
 |---|---|---|---|
 | Radius kota | 30 km dari titik data kota | ✋ Pilihan tim | Satu titik kelurahan mewakili kota; 30 km kira-kira mencakup wilayah kota dan pinggirannya. Contoh 26 Nov 2026: peringatan "Jakarta" (kecamatan di Tangerang) berjarak 14,4 km dari titik Kemayoran, ikut tampil |
-| Interval pengecekan | 15 menit | ✋ Pilihan tim | Nowcast BMKG berlaku 1–3 jam; 15 menit cukup cepat tanpa membebani server BMKG (RSS kecil, CAP hanya yang baru) |
-| Batas data basi | 45 menit | ✋ Pilihan tim | Tiga kali interval pengecekan gagal berturut-turut → UI dan agen memberi catatan "mungkin sudah berubah" |
+| Interval pengecekan | 30 menit (produksi), 15 menit (Docker lokal) | ✋ Pilihan tim | Nowcast BMKG berlaku 1–3 jam; 30 menit menjaga jatah jam komputasi database gratis (Neon tidur saat tidak dipakai) |
+| Batas data basi | 90 menit | ✋ Pilihan tim | Tiga kali interval pengecekan gagal berturut-turut → UI dan agen memberi catatan "mungkin sudah berubah" |
 | Tingkat peringatan | urgency/severity/certainty CAP apa adanya | 🟢 Resmi BMKG | Nowcast BMKG tidak memakai Waspada/Siaga/Awas, jadi SIAGA NUSA tidak memetakan tingkat CAP ke istilah status |
 
 Kode: [`pipeline/ingest/bmkg_alerts.py`](../pipeline/ingest/bmkg_alerts.py), `warnings()` di [`api/main.py`](../api/main.py).

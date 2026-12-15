@@ -95,7 +95,8 @@ def load_champion(cache_root):
         version = json.loads(pointer.read_text(encoding="utf-8"))["version"]
         local = cache_root / f"v{version}"
         from_cache = True
-        log.warning("MLflow tidak bisa dihubungi (%s); memakai salinan %s v%s", type(exc).__name__, MODEL_NAME, version)
+        log.warning("Model %s@%s tidak bisa diambil dari MLflow (server mati atau registry kosong, %s); "
+                    "memakai salinan v%s", MODEL_NAME, ALIAS, type(exc).__name__, version)
     return mlflow.sklearn.load_model(str(local)), version, from_cache
 
 

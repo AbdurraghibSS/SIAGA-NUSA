@@ -105,17 +105,65 @@ Di Swagger (`/docs`) tombol **Authorize** menerima `X-API-Key`. Batas per IP dis
 | [Esri](https://www.esri.com/) | Peta dasar Dark Gray · *Dark Gray basemap* | Atribusi · *Attribution* |
 | BNPB, BMKG, BPBD DKI, Kemenkes, ESDM | 10 panduan kesiapsiagaan & definisi resmi (PDF) untuk RAG agen Tanya, daftar di [`pipeline/knowledge.py`](pipeline/knowledge.py). PDF tidak di-commit · *Preparedness guides for the agent's RAG; PDFs are not committed* | Hak cipta penerbit · *Publisher's copyright* |
 
+## 🏗️ Arsitektur · *Architecture*
+
+```mermaid
+flowchart LR
+    subgraph SRC[Sumber data]
+        BMKG[BMKG<br/>prakiraan + peringatan CAP]
+        OM[Open-Meteo<br/>ERA5 · Previous Runs · GloFAS]
+        PB[PetaBencana<br/>laporan warga]
+        PDF[PDF panduan<br/>BNPB · BMKG · BPBD]
+    end
+    SCH[scheduler<br/>APScheduler] -->|extract| SRC
+    SCH -->|bersihkan + muat| PG[(PostgreSQL<br/>+ PostGIS)]
+    SCH -->|e5 + BM25| QD[(Qdrant)]
+    NB[notebook 03/04] -->|run + registrasi| MLF[MLflow<br/>siaganusa-hujan@champion]
+    MLF -->|job predict 05.30| SCH
+    WEB[nginx<br/>dasbor web] --> API[FastAPI]
+    API --> PG
+    API --> AG[Agen Gemini<br/>9 tool read-only]
+    AG -->|tool data| PG
+    AG -->|search_preparedness_guide| QD
+    U((Warga)) --> WEB
+```
+
+Agen tidak menjalankan *retrieve-then-answer* tetap. Gemini sendiri yang memilih tool mana (atau tidak ada) untuk setiap pertanyaan, maksimal 5 putaran, dan setiap langkahnya terlihat di "Lihat langkah agen".<br>
+*The agent is not a fixed retrieve-then-answer chain: Gemini decides which tool (if any) to call, up to 5 rounds, and every step is shown in the UI.*
+
 ## 🚀 Menjalankan · *Running*
+
+### Dari clean clone · *From a clean clone*
+
+```bash
+git clone https://github.com/AbdurraghibSS/SIAGA-NUSA.git && cd SIAGA-NUSA
+cp .env.example .env        # opsional: isi GEMINI_API_KEY; tanpa kunci agen jalan di mode hemat (tanpa LLM)
+docker compose up -d --build
+```
+
+Buka **http://localhost:8010**. Tidak ada langkah manual lain. Saat pertama kali start, `scheduler`:
+1. membuat tabel;
+2. mengisi data dari API sumber (prakiraan, ERA5 sejak 2017, GloFAS sejak 2010, Previous Runs sejak 2024, laporan warga 2 bulan terakhir);
+3. mengunduh PDF panduan resmi lalu membangun koleksi RAG di Qdrant;
+4. menghitung prediksi Model A dari salinan champion di [`models/`](models/).
+
+Start pertama butuh <!--DURASI--> (build image + unduh model embedding ±470 MB + backfill). Start berikutnya hanya hitungan detik. Pantau prosesnya dengan `docker compose logs -f scheduler`.<br>
+*Open http://localhost:8010. No other manual steps: on first start the scheduler creates the tables, backfills from the source APIs, downloads the official guides and builds the RAG collection, and predicts with the committed champion model.*
+
+> [!NOTE]
+> Semua service memakai `network_mode: host`, jadi stack ini ditujukan untuk Docker Engine di **Linux**. Di Docker Desktop (Mac/Windows), aktifkan *Settings → Resources → Network → Enable host networking* (Docker Desktop 4.34+).<br>
+> *All services use host networking: Docker Engine on Linux, or Docker Desktop 4.34+ with host networking enabled.*
+
+### Pengembangan · *Development*
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-cp .env.example .env
-pytest -q
+pytest -q                                  # 174 unit test, tanpa jaringan
 
-docker compose up -d --build               # db + qdrant + mlflow + scheduler + backend + frontend, ikut naik setiap Docker hidup
 python -m pipeline.run all                 # muat ulang penuh sekali (setelah itu scheduler yang menjaga data tetap segar)
-python -m pipeline.run knowledge           # RAG: PDF panduan di docs/ → embedding Gemini → Qdrant
+python -m pipeline.run knowledge           # bangun ulang RAG (PDF yang belum ada diunduh dulu)
+python scripts/uji_injeksi.py --seed-db    # uji prompt injection ke agen yang sedang jalan (docs/uji-keamanan.md)
 ```
 
 | Container | Isi | Alamat |
@@ -176,7 +224,7 @@ Batas 10 pertanyaan/menit tetap dihitung per pengguna (nginx membaca `CF-Connect
 | `predict` | ML | Peluang hujan ≥20 mm besok per kota dari `siaganusa-hujan@champion` (MLflow) → `rain_predictions` · *Tomorrow's ≥20 mm rain probability from the champion model* |
 | `rivers` | ETL | Debit sungai GloFAS per kota (riwayat 2010–sekarang + prakiraan 7 hari) · *GloFAS river discharge per city (2010–now + 7-day forecast)* |
 | `views` | SQL | CTE, window function (`DENSE_RANK`, `SUM OVER`), `FILTER`, `CASE WHEN` di [`sql/views.sql`](sql/views.sql) |
-| `knowledge` | RAG | PDF panduan → potongan 200 kata (tumpang tindih 40) → vektor dense `multilingual-e5-small` (384 dim) + sparse BM25, keduanya lokal (FastEmbed, tanpa kuota API) → Qdrant. Pencarian hybrid (RRF): 7/8 relevan di top-3 vs dense 5/8, BM25 6/8. Model dense diatur `EMBED_MODEL`/`EMBED_DIM` di `.env` (awalan e5 otomatis); setelah mengganti model, jalankan ulang job ini. Dijalankan manual · *Hybrid dense + BM25 local embeddings in Qdrant; dense model set via `EMBED_MODEL`/`EMBED_DIM`, rerun after changing it; run manually* |
+| `knowledge` | RAG | PDF panduan → potongan 200 kata (tumpang tindih 40) → vektor dense `multilingual-e5-small` (384 dim) + sparse BM25, keduanya lokal (FastEmbed, tanpa kuota API) → Qdrant. Pencarian hybrid (RRF): 7/8 relevan di top-3 vs dense 5/8, BM25 6/8. Model dense diatur `EMBED_MODEL`/`EMBED_DIM` di `.env` (awalan e5 otomatis); setelah mengganti model, jalankan ulang job ini. PDF yang belum ada diunduh dari URL resmi; scheduler menjalankan job ini sekali saat koleksi masih kosong · *Hybrid dense + BM25 local embeddings in Qdrant; missing PDFs are downloaded; the scheduler builds the collection once when it is empty* |
 
 Semua job idempotent (`ON CONFLICT`), dan setiap eksekusi tercatat di `ingest_runs` untuk halaman Status. Scheduler hanya membaca snapshot 2 hari terakhir (`--since-days 2`, ±2 detik per jam), dan `predict` menyimpan salinan model champion di `data/models/` sehingga tetap jalan walau MLflow mati.<br>
 *All jobs are idempotent (`ON CONFLICT`), and every run is logged in `ingest_runs` for the Status page.*
@@ -201,9 +249,37 @@ Semua job idempotent (`ON CONFLICT`), dan setiap eksekusi tercatat di `ingest_ru
 | `get_official_warnings` | Peringatan dini cuaca resmi BMKG di sekitar kota, plus cek satu kecamatan (nasional) |
 | `search_preparedness_guide` | RAG: 10 panduan resmi (BNPB, BMKG, BPBD DKI, Kemenkes, ESDM) di Qdrant |
 
-Pengaman · *Guardrails*: pola prompt injection ditolak sebelum memanggil Gemini, teks warga dibungkus `<data_warga>`, argumen tool divalidasi (kota di luar pilot → error terstruktur), tidak ada tool tulis/SQL bebas, setiap angka di jawaban dicocokkan dengan hasil tool, istilah Waspada/Siaga/Awas ditandai, batas 10 pertanyaan/menit/IP, dan setiap percakapan tercatat di `agent_logs`.
+Pengaman · *Guardrails*: pola prompt injection ditolak sebelum memanggil Gemini (termasuk di riwayat percakapan), giliran agen di riwayat wajib bertanda tangan HMAC server (riwayat palsu dibuang), teks warga dibungkus `<data_warga>` dan tanda `< >`-nya dijinakkan, argumen tool divalidasi (kota di luar pilot → error terstruktur), tidak ada tool tulis/SQL bebas, setiap angka di jawaban dicocokkan dengan hasil tool, istilah Waspada/Siaga/Awas ditandai, batas 10 pertanyaan/menit/IP, dan setiap percakapan tercatat di `agent_logs`. Hasil uji serangan sungguhan: [`docs/uji-keamanan.md`](docs/uji-keamanan.md).
 
 Hemat kuota Gemini gratis · *Free-tier quota*: (1) pertanyaan pembuka yang sama dijawab dari cache 10 menit; (2) model kena 429 (kuota) atau 503/504 (server ramai) → model itu diistirahatkan, pindah ke `gemini-3.6-flash` lalu `gemini-3.5-flash-lite`; (3) semua model habis atau kunci kosong → **mode hemat** tanpa LLM ([`api/agent/fallback.py`](api/agent/fallback.py)): maksud pertanyaan dikenali dengan kata kunci, tool yang sama dipanggil, jawaban dari template. Embedding RAG lokal, jadi pencarian panduan tidak pernah memakai kuota.
+
+## ✅ Peta kriteria final project · *Rubric map*
+
+| Kriteria · *Criterion* | Bukti · *Evidence* |
+|---|---|
+| Ingestion, cleaning, storage otomatis end-to-end | `scheduler` (15 menit / per jam / harian) + GitHub Actions dipicu pg_cron; job idempotent, tercatat di `ingest_runs` dan halaman Status. [`docs/data-processing.md`](docs/data-processing.md) |
+| Model dilatih, jadi artefak, dievaluasi dengan split yang benar, dipakai app | Split waktu latih/validasi/uji, PR-AUC/F1/Brier + bootstrap. Model A `@champion` dipanggil job `predict` → `/api/rain-outlook`, dasbor, dan tool agen. [`notebooks/04`](notebooks/04_model_a_hujan.ipynb) |
+| Agen memutuskan kapan retrieval, jawaban grounded dengan sumber | Gemini function calling memilih dari 9 tool; RAG hanya salah satu tool. Jawaban membawa label sumber, judul, penerbit, dan halaman panduan |
+| `docker compose up` dari clean clone | [Dari clean clone](#dari-clean-clone--from-a-clean-clone): tabel, backfill, RAG, dan prediksi terisi sendiri |
+| Live di URL publik | Vercel + Supabase + Qdrant Cloud, lihat [Deploy](#%EF%B8%8F-deploy-gratis-tanpa-kartu-kredit--free-deployment-no-credit-card) |
+| Banyak run MLflow + model terbaik diregistrasi | 16 run di 2 eksperimen, `siaganusa-hujan` v1 `@champion`. [`docs/eksperimen-mlflow.md`](docs/eksperimen-mlflow.md) |
+| Uji prompt injection nyata + pertahanan terdokumentasi | 11 serangan ke agen sungguhan, sebelum dan sesudah perbaikan. [`docs/uji-keamanan.md`](docs/uji-keamanan.md), [`scripts/uji_injeksi.py`](scripts/uji_injeksi.py), [`tests/unit/test_injection_defense.py`](tests/unit/test_injection_defense.py) |
+
+## ⚠️ Keterbatasan · *Known limitations*
+
+Bagian terlemah sistem ini, ditulis terbuka supaya tidak disalahartikan:<br>
+*The weakest parts of the system, stated openly:*
+
+1. **Presisi Model A rendah (0,26).** Model dibuat untuk recall tinggi (0,75), jadi kira-kira 3 dari 4 hari yang diprediksi hujan ≥20 mm (peluang di atas ambang 0,13) ternyata tidak mencapainya. Data latih juga baru ±1,5 tahun, karena arsip prakiraan "sehari sebelumnya" baru ada sejak Februari 2024.<br>
+   *Model A precision is low (0.26) by design for recall; only ±1.5 years of day-before forecast archives exist.*
+2. **Model B (banjir per kecamatan) belum dibangun.** Label dari laporan warga PetaBencana terlalu bias: separuhnya latihan/uji, dan jumlah pelapor naik-turun antar-musim ([notebook 01](notebooks/01_petabencana_go_no_go.ipynb)). Sebagai gantinya dipakai indeks risiko berbobot manual, yang sudah diuji di MLflow.<br>
+   *Model B was not built because the citizen-report label is too biased; a tested manual risk index is used instead.*
+3. **Satu titik per kota.** Cuaca setiap kota diambil dari satu kelurahan, sehingga hujan lokal di kecamatan lain bisa terlewat.<br>
+   *One data point per city; local rain elsewhere in the city can be missed.*
+4. **Pertahanan injection berlapis, tapi lapis tengahnya tetap LLM.** Regex hanya menangkap pola umum; parafrase lolos ke Gemini, dan di titik itu yang menahan adalah system prompt, tool read-only, dan validator. Validator menandai angka atau istilah status yang mencurigakan, tetapi tidak menghapus jawaban.<br>
+   *Regex catches common patterns only; paraphrases reach Gemini, where the system prompt, read-only tools, and the validator hold the line.*
+5. **Bergantung pada layanan gratis.** Kuota Gemini gratis, batas per IP disimpan di memori tiap instance Vercel, dan stack lokal memakai `network_mode: host` (Linux). Clean clone membangun RAG dari 8 dari 10 PDF, karena 2 PDF tidak punya URL unduhan publik.<br>
+   *Free-tier dependencies; host networking; a clean clone indexes 8 of 10 guides (2 have no public download URL).*
 
 ## 🚧 Status & Roadmap
 
@@ -219,13 +295,13 @@ Proyek ini sedang dikembangkan (30 Oktober – 23 Desember 2026).<br>
 - [x] Prediksi Model A di dasbor: peluang + kelas Rendah/Sedang/Tinggi (job `predict`) · *Model A predictions on the dashboard*
 - [x] Peringatan dini cuaca BMKG (nowcast CAP + PostGIS) di dasbor, peta, dan agen · *BMKG nowcast warnings in dashboard, map, and agent*
 - [ ] Model B (bila lolos *gate*) · *Model B (if it passes the gate)*
-- [x] Agen Gemini + 8 tools + RAG panduan resmi di Qdrant · *Gemini agent + 8 tools + RAG on official guides in Qdrant*
+- [x] Agen Gemini + 9 tool + RAG panduan resmi di Qdrant · *Gemini agent + 9 tools + RAG on official guides in Qdrant*
 - [x] Widget Tanya di dasbor dengan "Lihat langkah agen" · *Ask widget with agent steps*
 - [ ] Laporan situasi otomatis · *Automatic situation report*
-- [x] `docker compose up`: db + backend + frontend · *db + backend + frontend containers*
+- [x] `docker compose up` dari clean clone tanpa langkah manual · *`docker compose up` from a clean clone, no manual steps*
 - [x] Deploy gratis: Vercel + Supabase + Qdrant Cloud + GitHub Actions · *Free deployment*
 - [ ] Deploy Azure VM (opsional) · *Azure VM deployment (optional)*
-- [ ] Uji keamanan prompt injection · *Prompt injection security testing*
+- [x] Uji keamanan prompt injection, [hasil](docs/uji-keamanan.md) · *Prompt injection security testing*
 - [ ] Showcase — 23 Desember 2026
 
 ## 🎓 Konteks · *Context*

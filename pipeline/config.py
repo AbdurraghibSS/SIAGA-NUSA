@@ -92,10 +92,14 @@ class Settings(BaseSettings):
 
     @property
     def db_transaction_pooler(self) -> bool:
-        """Supabase transaction pooler (port 6543): koneksi pendek, tanpa prepared statement."""
+        """Transaction pooler: koneksi pendek, tanpa prepared statement.
+
+        Neon memakai host berakhiran `-pooler` (port tetap 5432), Supabase memakai port 6543."""
         from urllib.parse import urlsplit
 
-        return urlsplit(self.database_url).port == 6543
+        url = urlsplit(self.database_url)
+        host = url.hostname or ""
+        return url.port == 6543 or (host.endswith(".neon.tech") and host.split(".")[0].endswith("-pooler"))
 
     @property
     def snapshot_dir(self) -> Path:

@@ -24,6 +24,8 @@ print('\n'.join(p['dependencies'] + [d for e in extras for d in p['optional-depe
 COPY pipeline ./pipeline
 COPY api ./api
 COPY sql ./sql
+# Salinan Model A @champion: dipakai job predict kalau registry MLflow kosong (clean clone) atau mati.
+COPY models ./models
 RUN pip install --no-deps -e .
 
 # Jalankan sebagai pengguna biasa, bukan root.

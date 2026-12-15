@@ -12,8 +12,10 @@ di ingest_runs sehingga terlihat di halaman Status):
                            ERA5 tertinggal ±5 hari dan GloFAS/Previous Runs berubah harian,
                            jadi cukup sekali. `predict` butuh server MLflow (Model A @champion).
 
-Saat mulai: job per jam langsung dijalankan sekali, dan job harian ikut dijalankan kalau
-prediksi Model A untuk besok belum ada (mis. laptop baru dinyalakan siang hari).
+Saat mulai: job per jam langsung dijalankan sekali, koleksi RAG dibangun kalau masih kosong,
+dan job harian ikut dijalankan kalau prediksi Model A untuk besok belum ada (mis. laptop baru
+dinyalakan siang hari). Karena itu clean clone cukup `docker compose up`: DB kosong terisi
+dari API sumber, PDF panduan diunduh, dan Model A memakai salinan champion di `models/`.
 Satu job tidak pernah berjalan dobel (max_instances=1); jadwal yang terlewat saat mesin
 tidur dijalankan sekali saja begitu bangun (coalesce + misfire_grace_time).
 """
@@ -57,6 +59,18 @@ def prediction_ready_for_tomorrow() -> bool:
     return latest is not None and latest >= tomorrow
 
 
+def ensure_knowledge() -> int:
+    """Clean clone: koleksi RAG kosong → unduh PDF panduan + bangun koleksi Qdrant sekali.
+
+    Koleksi yang sudah berisi tidak disentuh (membangun ulang butuh ±beberapa menit CPU)."""
+    from pipeline import knowledge
+
+    if knowledge.collection_ready():
+        return 0
+    log.info("koleksi RAG kosong: mengunduh PDF panduan dan membangun koleksi Qdrant")
+    return run.main(["knowledge"])
+
+
 def build_scheduler():
     from apscheduler.schedulers.blocking import BlockingScheduler
     from apscheduler.triggers.cron import CronTrigger
@@ -77,6 +91,7 @@ def main() -> int:
     log.info("mulai: menjalankan job per jam + peringatan dini sekali")
     hourly()
     alerts()
+    ensure_knowledge()
     if not prediction_ready_for_tomorrow():
         log.info("prediksi besok belum ada: menjalankan job harian sekarang")
         daily()

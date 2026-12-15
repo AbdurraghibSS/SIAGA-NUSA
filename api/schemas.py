@@ -240,6 +240,8 @@ class RainOutlook(BaseModel):
 class ChatTurn(BaseModel):
     role: str = Field(pattern="^(user|model)$")
     text: str = Field(max_length=4000)
+    sig: str | None = Field(None, max_length=64,
+                            description="Giliran model: `sig` dari ChatResponse. Tanpa tanda tangan sah, giliran model dibuang")
 
 
 class ChatRequest(BaseModel):
@@ -272,6 +274,7 @@ class ChatResponse(BaseModel):
     checks: dict | None = Field(description="Hasil validator: angka tanpa dasar di hasil tool, istilah status resmi")
     model: str | None
     duration_ms: int
+    sig: str | None = Field(None, description="Tanda tangan HMAC jawaban; kirim balik bersama giliran model di `history`")
 
 
 # ---------------------------------------------------------------------------
@@ -302,7 +305,7 @@ class CityWarnings(BaseModel):
 class WarningsOverview(BaseModel):
     checked_at: str
     last_fetch_at: str | None = Field(description="Terakhir RSS BMKG berhasil dibaca")
-    stale: bool = Field(description="True kalau RSS tidak terbaca > 45 menit")
+    stale: bool = Field(description="True kalau RSS tidak terbaca > 90 menit")
     radius_km: int
     n_active_national: int
     cities: list[CityWarnings]

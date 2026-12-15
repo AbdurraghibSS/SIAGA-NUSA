@@ -1,3 +1,4 @@
+import pytest
 from datetime import datetime, timedelta, timezone
 
 from api.logic import cell_center, local_iso, summarize
@@ -46,3 +47,27 @@ def test_local_iso_uses_location_timezone():
 def test_cell_center_matches_grid_cell_encoding():
     # clean.petabencana.grid_cell: round(lon / 0.05), round(lat / 0.05)
     assert cell_center("2137_-124") == (106.85, -6.2)
+
+
+def test_health_fails_fast_when_db_hangs(monkeypatch):
+    """Pooler Supabase menerima koneksi tapi DB di belakangnya mati: health harus 503 cepat, bukan menggantung."""
+    import time as _time
+
+    from fastapi import HTTPException
+
+    from api import main
+
+    monkeypatch.setattr(main, "HEALTH_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(main, "_ping_db", lambda: _time.sleep(2))
+    t0 = _time.monotonic()
+    with pytest.raises(HTTPException) as err:
+        main.health()
+    assert err.value.status_code == 503 and "tidak menjawab" in err.value.detail
+    assert _time.monotonic() - t0 < 1
+
+
+def test_health_ok(monkeypatch):
+    from api import main
+
+    monkeypatch.setattr(main, "_ping_db", lambda: None)
+    assert main.health() == {"status": "ok", "db": "ok"}

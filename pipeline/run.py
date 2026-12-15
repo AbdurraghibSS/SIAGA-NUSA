@@ -17,7 +17,7 @@ Job:
   predict    Model A: peluang hujan ≥20 mm besok per kota (model @champion dari MLflow)
   rivers     ETL: debit sungai GloFAS (riwayat per tahun + 14 hari terakhir + prakiraan 7 hari)
   views      transformasi SQL (view analitik)
-  knowledge  RAG: PDF panduan BNPB/BMKG/BPBD di docs/ → Qdrant (tidak ikut `all`)
+  knowledge  RAG: PDF panduan BNPB/BMKG/BPBD (diunduh kalau belum ada) → Qdrant (tidak ikut `all`)
 Semua job idempotent: menjalankan ulang tidak membuat baris ganda.
 """
 
@@ -119,8 +119,9 @@ def job_raw() -> None:
         with db.JobRun(f"raw_{source}") as run:
             envelopes = read_envelopes(settings.snapshot_dir, source, since=SINCE)
             run.read = len(envelopes)
-            run.loaded = db.load_dataframe(raw_payload_frame(envelopes), "raw_payloads",
-                                           ("source", "location", "fetched_at"), casts={"payload": "jsonb"})
+            key = ("source", "location", "fetched_at")
+            rows = db.drop_known(raw_payload_frame(envelopes), "raw_payloads", key, "fetched_at")
+            run.loaded = db.load_dataframe(rows, "raw_payloads", key, casts={"payload": "jsonb"})
 
 
 def job_forecasts() -> None:
@@ -128,7 +129,8 @@ def job_forecasts() -> None:
         envelopes = read_envelopes(settings.snapshot_dir, "bmkg", since=SINCE)
         clean, rejects = bmkg_frame(envelopes)
         run.read = len(envelopes)
-        run.loaded = db.load_dataframe(clean, "forecast_bmkg", ("location", "analysis_at", "valid_at"))
+        key = ("location", "analysis_at", "valid_at")
+        run.loaded = db.load_dataframe(db.drop_known(clean, "forecast_bmkg", key, "analysis_at"), "forecast_bmkg", key)
         run.rejected = len(rejects)
         db.quarantine("forecast_bmkg", rejects)
         run.detail = f"{len(clean)} baris unik dari {len(envelopes)} snapshot"
@@ -137,7 +139,9 @@ def job_forecasts() -> None:
         envelopes = read_envelopes(settings.snapshot_dir, "open-meteo", since=SINCE)
         clean, rejects = openmeteo_frame(envelopes)
         run.read = len(envelopes)
-        run.loaded = db.load_dataframe(clean, "forecast_hourly", ("location", "issued_at", "valid_at"))
+        # Satu run per kota dimuat utuh dalam satu transaksi, jadi cukup dicek per (kota, run).
+        rows = db.drop_known(clean, "forecast_hourly", ("location", "issued_at"), "issued_at")
+        run.loaded = db.load_dataframe(rows, "forecast_hourly", ("location", "issued_at", "valid_at"))
         run.rejected = len(rejects)
         db.quarantine("forecast_openmeteo", rejects)
         run.detail = f"{clean['issued_at'].nunique() if not clean.empty else 0} run"
@@ -145,6 +149,11 @@ def job_forecasts() -> None:
 
 def _today_wib() -> date:
     return datetime.now(ZoneInfo("Asia/Jakarta")).date()
+
+
+# Job harian membaca arsip bertahun-tahun, tetapi hanya hari-hari terakhir yang nilainya masih berubah.
+# Baris lebih lama yang sudah ada di DB tidak dikirim ulang.
+REFRESH_DAYS = 30
 
 
 def job_history() -> None:
@@ -190,7 +199,11 @@ def job_floods() -> None:
             log.warning("floods: sebagian bulan gagal ditarik, memakai arsip lokal yang ada")
         floods, rejects, n_raw = flood_frame(archive_dir)
         run.read = n_raw
-        run.loaded = db.load_dataframe(floods, "flood_reports", ("pkey",), update=("exclusion_reason",))
+        # Penanda hanya bisa berubah di bulan yang ditarik ulang. Kalau ATURAN penandanya diubah di kode,
+        # muat ulang semua dengan mengosongkan flood_reports dulu.
+        rows = db.drop_known(floods, "flood_reports", ("pkey",), "created_at",
+                             before=pd.Timestamp(prev_month, tz="Asia/Jakarta"))
+        run.loaded = db.load_dataframe(rows, "flood_reports", ("pkey",), update=("exclusion_reason",))
         run.rejected = len(rejects)
         db.quarantine("floods_petabencana", rejects)
         n_excluded = int(floods["exclusion_reason"].notna().sum())
@@ -210,7 +223,9 @@ def job_archive() -> None:
         df = previous_runs_frame(list(archive_dir.glob("previous_runs_*.json")), PILOT_LOCATIONS)
         run.read = len(df)
         value_cols = [c for c in df.columns if c not in ("location", "date", "model")]
-        run.loaded = db.load_dataframe(df, "forecast_archive_daily", ("location", "date", "model"), update=tuple(value_cols))
+        key = ("location", "date", "model")
+        rows = db.drop_known(df, "forecast_archive_daily", key, "date", before=_today_wib() - timedelta(days=REFRESH_DAYS))
+        run.loaded = db.load_dataframe(rows, "forecast_archive_daily", key, update=tuple(value_cols))
         run.detail = (f"{df['model'].nunique()} model, {df['date'].min()} s.d. {df['date'].max()}"
                       if not df.empty else "kosong")
 
@@ -245,7 +260,10 @@ def job_rivers() -> None:
         # Angka terbaru menang untuk tanggal yang sama.
         df = pd.concat([history, recent]).drop_duplicates(["point", "date"], keep="last")
         run.read = len(history) + len(recent)
-        run.loaded = db.load_dataframe(df, "river_daily", ("point", "date"), update=("discharge_m3s", "is_forecast"))
+        # Baris lama yang masih berstatus prakiraan (mis. job mati lama) belum final: tetap dikirim.
+        rows = db.drop_known(df, "river_daily", ("point", "date"), "date",
+                             before=today - timedelta(days=REFRESH_DAYS), where="NOT is_forecast")
+        run.loaded = db.load_dataframe(rows, "river_daily", ("point", "date"), update=("discharge_m3s", "is_forecast"))
         rejects = pd.concat([rejects, bad])
         run.rejected = len(rejects)
         db.quarantine("rivers_glofas", rejects)
@@ -253,13 +271,17 @@ def job_rivers() -> None:
 
 
 def job_knowledge() -> None:
-    """RAG: PDF panduan di docs/ → embedding Gemini → Qdrant. Tidak ikut `all` (butuh PDF lokal + kunci Gemini)."""
+    """RAG: PDF panduan (yang belum ada diunduh dulu) → embedding lokal → Qdrant. Tidak ikut `all`;
+    scheduler menjalankannya sekali saat start kalau koleksi masih kosong."""
     from pipeline import knowledge
 
     with db.JobRun("knowledge_rag") as run:
+        dl = knowledge.download_missing(settings.knowledge_dir)
         s = knowledge.build(settings.knowledge_dir)
         run.read = run.loaded = s["chunks"]
         run.detail = f"{settings.qdrant_collection}: " + ", ".join(s["docs"])
+        if dl["downloaded"]:
+            run.detail += f"; diunduh: {len(dl['downloaded'])} PDF"
         if s["missing"]:
             run.detail += f"; PDF belum ada: {', '.join(s['missing'])}"
 

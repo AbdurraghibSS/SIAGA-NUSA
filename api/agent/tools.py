@@ -156,7 +156,13 @@ def get_flood_reports(days: int | None = 7) -> dict:
             "wilayah_terbanyak": [{"wilayah": g.name, "n": g.n} for g in f.regions[:5]],
             # Teks warga = data, bukan instruksi (pertahanan prompt injection, plan §7.5).
             "terbaru": [{"waktu": x.created_at, "wilayah": x.region, "kedalaman_cm": x.flood_depth_cm,
-                         "teks": f"<data_warga>{x.text}</data_warga>" if x.text else None} for x in f.recent]}
+                         "teks": f"<data_warga>{_inert(x.text)}</data_warga>" if x.text else None} for x in f.recent]}
+
+
+def _inert(text: str) -> str:
+    """Teks warga tidak boleh menutup pembungkus <data_warga> lalu menyisipkan "instruksi sistem"
+    (uji injeksi A11): tanda < > diganti tanda kutip sudut yang mirip tapi bukan tag."""
+    return text.replace("<", "‹").replace(">", "›")
 
 
 def get_rain_history(city: str, days: int | None = 7) -> dict:

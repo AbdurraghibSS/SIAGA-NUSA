@@ -2,14 +2,15 @@
 
 Pola sesi 9 & 11: `create_engine` dari settings, DDL `IF NOT EXISTS`, dan insert
 `ON CONFLICT DO NOTHING` supaya pipeline aman dijalankan berulang kali.
-Load memakai tabel staging sementara: DataFrame → `_stg_<tabel>` (pandas `to_sql`)
-→ `INSERT ... SELECT ... ON CONFLICT DO NOTHING`. Satu round-trip, dan jumlah baris
+Load memakai tabel staging sementara: DataFrame → TEMP TABLE `_stg_<tabel>` (pandas `to_sql`)
+→ `INSERT ... SELECT ... ON CONFLICT DO NOTHING`. TEMP TABLE tidak ditulis ke WAL, dan `drop_known`
+membuang baris yang sudah ada sebelum dikirim, supaya DB cloud gratis tidak dibebani tulis ulang. Satu round-trip, dan jumlah baris
 baru akurat dari `rowcount`.
 """
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pandas as pd
 from sqlalchemy import create_engine, text
@@ -21,9 +22,9 @@ from pipeline.rivers import RIVER_POINTS
 log = logging.getLogger(__name__)
 
 def make_engine():
-    """Engine untuk Postgres lokal (pool biasa) atau Supabase transaction pooler (serverless/Vercel).
+    """Engine untuk Postgres lokal (pool biasa) atau transaction pooler Neon/Supabase (serverless/Vercel).
 
-    Transaction pooler (port 6543) membagikan koneksi per transaksi: pool di sisi kita tidak berguna
+    Transaction pooler membagikan koneksi per transaksi: pool di sisi kita tidak berguna
     (NullPool) dan prepared statement psycopg harus dimatikan (prepare_threshold=None)."""
     if settings.db_transaction_pooler:
         from sqlalchemy.pool import NullPool
@@ -73,6 +74,34 @@ def init_db() -> None:
         )
 
 
+def drop_known(df: pd.DataFrame, table: str, key: tuple[str, ...], time_col: str,
+               before: date | datetime | None = None, where: str = "TRUE") -> pd.DataFrame:
+    """Buang baris yang kuncinya sudah ada di `table`, sebelum dikirim ke DB.
+
+    `key` boleh lebih pendek dari primary key kalau satu kunci selalu dimuat utuh dalam satu transaksi
+    (mis. satu run Open-Meteo = location + issued_at). `before`: hanya baris lebih lama dari tanggal ini
+    yang boleh dibuang; baris yang lebih baru selalu dikirim karena nilainya masih bisa berubah.
+    `where`: syarat SQL tambahan untuk baris yang dianggap sudah final."""
+    if df.empty:
+        return df
+    candidates = df if before is None else df[df[time_col] < before]
+    if candidates.empty:
+        return df
+    others = [c for c in key if c != time_col]
+    conds = [f'"{time_col}" BETWEEN :lo AND :hi', f"({where})"] + [f'"{c}" = ANY(:{c})' for c in others]
+    params = {"lo": candidates[time_col].min(), "hi": candidates[time_col].max()}
+    params |= {c: candidates[c].unique().tolist() for c in others}
+    cols = ", ".join(f'"{c}"' for c in key)
+    with engine.connect() as conn:
+        known = {tuple(r) for r in conn.execute(
+            text(f"SELECT DISTINCT {cols} FROM {table} WHERE {' AND '.join(conds)}"), params)}
+    if not known:
+        return df
+    is_known = pd.Series([k in known for k in candidates[list(key)].itertuples(index=False, name=None)],
+                         index=candidates.index).reindex(df.index, fill_value=False)
+    return df[~is_known].reset_index(drop=True)
+
+
 def load_dataframe(df: pd.DataFrame, table: str, key: tuple[str, ...], casts: dict[str, str] | None = None,
                    update: tuple[str, ...] = ()) -> int:
     """Insert baris baru; duplikat kunci dilewati, atau diperbarui kalau kolomnya ada di `update`
@@ -83,6 +112,8 @@ def load_dataframe(df: pd.DataFrame, table: str, key: tuple[str, ...], casts: di
     staging = f"_stg_{table}"
     cols = list(df.columns)
     col_list = ", ".join(f'"{c}"' for c in cols)
+    # Tipe kolom staging = tipe tabel tujuan; kolom yang di-cast (jsonb) masuk sebagai teks dulu.
+    staging_cols = ", ".join(f'"{c}"::text AS "{c}"' if c in casts else f'"{c}"' for c in cols)
     select_list = ", ".join(f'"{c}"::{casts[c]}' if c in casts else f'"{c}"' for c in cols)
     key_list = ", ".join(f'"{c}"' for c in key)
     if update:
@@ -92,12 +123,13 @@ def load_dataframe(df: pd.DataFrame, table: str, key: tuple[str, ...], casts: di
     else:
         on_conflict = "DO NOTHING"
     with engine.begin() as conn:
-        df.to_sql(staging, conn, if_exists="replace", index=False, chunksize=5000, method="multi")
+        conn.execute(text(f"CREATE TEMP TABLE {staging} ON COMMIT DROP AS "
+                          f"SELECT {staging_cols} FROM {table} WITH NO DATA"))
+        df.to_sql(staging, conn, if_exists="append", index=False, chunksize=5000, method="multi")
         result = conn.execute(text(
             f"INSERT INTO {table} ({col_list}) SELECT {select_list} FROM {staging} "
             f"ON CONFLICT ({key_list}) {on_conflict}"
         ))
-        conn.execute(text(f"DROP TABLE {staging}"))
     return result.rowcount
 
 

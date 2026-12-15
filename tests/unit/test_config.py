@@ -8,6 +8,9 @@ def test_supabase_url_gets_psycopg_driver_and_pooler_detection():
     assert s.database_url.startswith("postgresql+psycopg://") and s.db_transaction_pooler
     s = Settings(database_url="postgres://u:pw@host:5432/db")
     assert s.database_url.startswith("postgresql+psycopg://") and not s.db_transaction_pooler
+    neon = "postgresql://u:pw@ep-cool-name-a1b2c3{}.ap-southeast-1.aws.neon.tech/neondb?sslmode=require"
+    assert Settings(database_url=neon.format("-pooler")).db_transaction_pooler
+    assert not Settings(database_url=neon.format("")).db_transaction_pooler
     assert Settings(database_url="postgresql+psycopg://u:p@localhost:5434/x").database_url.endswith("5434/x")
 
 

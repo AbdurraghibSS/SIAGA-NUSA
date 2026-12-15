@@ -1,10 +1,11 @@
-# Peringatan dini cuaca BMKG (nowcast CAP) → Postgres produksi, tiap 15 menit.
-# Nowcast berlaku 1–3 jam; GitHub bisa menunda cron beberapa menit, jadi dasbor menandai data basi > 45 menit.
+# Peringatan dini cuaca BMKG (nowcast CAP) → Postgres produksi, tiap 30 menit.
+# Nowcast berlaku 1–3 jam; GitHub bisa menunda cron beberapa menit, jadi dasbor menandai data basi > 90 menit.
+# 30 menit (bukan 15): tiap run membangunkan database Neon ±5 menit, jatah gratisnya 100 CU-jam/bulan.
 name: Peringatan dini BMKG
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 concurrency:

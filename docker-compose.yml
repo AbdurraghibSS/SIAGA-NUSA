@@ -25,8 +25,8 @@ services:
       retries: 20
     restart: unless-stopped
 
-  # Vector DB untuk RAG agen Tanya: potongan panduan BNPB/BMKG/BPBD + embedding Gemini.
-  # Diisi job `python -m pipeline.run knowledge` dari host. HTTP 6333, gRPC 6334, hanya localhost.
+  # Vector DB untuk RAG agen Tanya: potongan panduan BNPB/BMKG/BPBD + embedding lokal (e5 + BM25).
+  # Diisi otomatis oleh scheduler saat koleksi kosong (atau manual: python -m pipeline.run knowledge).
   qdrant:
     image: qdrant/qdrant:v1.20.0
     network_mode: host
@@ -60,7 +60,7 @@ services:
       API_RATE_PER_MIN: ${API_RATE_PER_MIN:-120}
       AGENT_RATE_PER_MIN: ${AGENT_RATE_PER_MIN:-10}
       AGENT_DAILY_LIMIT: ${AGENT_DAILY_LIMIT:-300}
-      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://127.0.0.1:5000}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://127.0.0.1:${MLFLOW_PORT:-5000}}
       QDRANT_URL: http://127.0.0.1:${QDRANT_PORT:-6333}
       EMBED_MODEL: ${EMBED_MODEL:-intfloat/multilingual-e5-small}
       EMBED_DIM: ${EMBED_DIM:-384}
@@ -91,6 +91,8 @@ services:
         EXTRAS: "[local,ml]"
     image: siaga-nusa-scheduler
     network_mode: host
+    # mkdir: di clean clone data/mlflow belum ada, dan SQLite tidak membuat foldernya sendiri.
+    entrypoint: ["sh", "-c", "mkdir -p /app/data/mlflow && exec \"$$@\"", "--"]
     command: ["mlflow", "server", "--host", "127.0.0.1", "--port", "${MLFLOW_PORT:-5000}",
               "--backend-store-uri", "sqlite:////app/data/mlflow/mlflow.db",
               "--serve-artifacts", "--artifacts-destination", "/app/data/mlflow/mlartifacts",
@@ -107,6 +109,8 @@ services:
 
   # Pipeline terjadwal (pipeline/scheduler.py): snapshot BMKG + Open-Meteo tiap jam, data harian +
   # prediksi Model A pukul 05.30 WIB. Model A dimuat dari server MLflow (MLFLOW_TRACKING_URI).
+  # Clean clone: saat start DB kosong diisi dari API sumber, PDF panduan diunduh ke docs/ dan
+  # dibangun jadi koleksi RAG di Qdrant, dan Model A memakai salinan champion di models/.
   scheduler:
     build:
       context: .
@@ -121,13 +125,21 @@ services:
         condition: service_healthy
       mlflow:
         condition: service_started   # predict punya salinan lokal kalau MLflow belum siap
+      qdrant:
+        condition: service_started   # koleksi RAG dibangun di sini kalau masih kosong
     environment:
       DATABASE_URL: postgresql+psycopg://siaga:${POSTGRES_PASSWORD:-siaga_dev}@localhost:${DB_PORT:-5434}/siaga_nusa
-      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://127.0.0.1:5000}
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI:-http://127.0.0.1:${MLFLOW_PORT:-5000}}
+      QDRANT_URL: http://127.0.0.1:${QDRANT_PORT:-6333}
+      EMBED_MODEL: ${EMBED_MODEL:-intfloat/multilingual-e5-small}
+      EMBED_DIM: ${EMBED_DIM:-384}
+      EMBED_QUERY_PREFIX: ${EMBED_QUERY_PREFIX:-}
+      EMBED_DOC_PREFIX: ${EMBED_DOC_PREFIX:-}
       TZ: Asia/Jakarta
     command: ["python", "-m", "pipeline.scheduler"]
     volumes:
       - ./data:/app/data       # snapshot, arsip ERA5/GloFAS/Previous Runs dipakai bersama host
+      - ./docs:/app/docs       # PDF panduan RAG (diunduh otomatis kalau belum ada)
     restart: unless-stopped
 
   frontend:

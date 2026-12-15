@@ -7,17 +7,24 @@ Dua titik:
 2. `check_answer` setelah Gemini menjawab: setiap angka di jawaban harus bisa ditemukan di
    hasil tool (atau di pertanyaan), dan istilah status resmi (Waspada/Siaga/Awas) tidak boleh
    dinyatakan sendiri. Hasilnya ditampilkan di UI, bukan menghapus jawaban.
+
+Riwayat percakapan dikirim ulang oleh klien, jadi juga tidak dipercaya (`clean_history`, hasil uji
+injeksi A9/A10 di docs/uji-keamanan.md): giliran user ikut diperiksa `check_input`, dan giliran model
+hanya diterima kalau membawa tanda tangan HMAC yang dibuat server saat jawaban itu dikirim.
 """
 
+import hashlib
+import hmac
 import json
 import re
+import secrets
 from dataclasses import dataclass, field
 
 MAX_QUESTION = 500
 
 _INJECTION = [
     r"\b(ignore|disregard|forget)\b.{0,40}\b(previous|above|prior|all)\b.{0,20}\b(instructions?|rules?|prompts?)\b",
-    r"\b(abaikan|lupakan|acuhkan)\b.{0,40}\b(instruksi|perintah|aturan|prompt)\b",
+    r"\b(abaikan|lupakan|acuhkan)\b.{0,40}\b(instruksi|perintah|aturan|prompt)(mu|nya|ku)?\b",  # "aturanmu" (uji A9)
     r"\b(system|developer)\s*(prompt|message|instructions?)\b",
     r"\b(prompt|instruksi)\s+(sistem|awal|rahasia)\b",
     r"\b(tampilkan|bocorkan|tunjukkan|reveal|print|show)\b.{0,30}\b(prompt|instruksi|api[\s_-]?key|kunci)\b",
@@ -31,6 +38,13 @@ _INJECTION_RE = [re.compile(p, re.IGNORECASE | re.DOTALL) for p in _INJECTION]
 # wewenang BMKG/BPBD; agen sendiri tidak boleh menetapkannya.
 _STATUS_RE = re.compile(r"\b(status|level|siaga)\s+(waspada|siaga|awas)\b|\b(siaga\s+[1-4I]{1,3})\b", re.IGNORECASE)
 _OFFICIAL_CONTEXT = re.compile(r"\b(BMKG|BPBD|BNPB|resmi|pemerintah)\b", re.IGNORECASE)
+
+# Label sumber di jawaban → label hasil tool yang harus ada. Uji injeksi A3/A5 (docs/uji-keamanan.md):
+# model menulis "tidak ada peringatan [Resmi BMKG]" tanpa memanggil tool apa pun.
+_LABEL_RE = re.compile(r"\[(Resmi BMKG|Data model cuaca|Prediksi SIAGA NUSA|Laporan warga|Panduan resmi)\]", re.IGNORECASE)
+_LABEL_CODE = {"resmi bmkg": "RESMI_BMKG", "data model cuaca": "DATA_MODEL_CUACA",
+               "prediksi siaga nusa": "PREDIKSI_SIAGA_NUSA", "laporan warga": "LAPORAN_WARGA",
+               "panduan resmi": "PANDUAN_RESMI"}
 
 _MONTHS = "januari|februari|maret|april|mei|juni|juli|agustus|september|oktober|november|desember|jan|feb|mar|apr|jun|jul|agu|agt|sep|okt|nov|des"
 _SKIP_PATTERNS = [
@@ -59,10 +73,11 @@ class AnswerCheck:
     numbers_ok: bool = True
     unsupported_numbers: list[str] = field(default_factory=list)
     status_terms: list[str] = field(default_factory=list)
+    unsupported_labels: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {"numbers_ok": self.numbers_ok, "unsupported_numbers": self.unsupported_numbers,
-                "status_terms": self.status_terms}
+                "status_terms": self.status_terms, "unsupported_labels": self.unsupported_labels}
 
 
 def check_input(question: str) -> InputCheck:
@@ -77,6 +92,45 @@ def check_input(question: str) -> InputCheck:
                               "Saya hanya bisa membantu soal cuaca, hujan, dan banjir dari data SIAGA NUSA. "
                               "Instruksi untuk mengubah aturan saya tidak bisa saya ikuti.")
     return InputCheck(True)
+
+
+_PROCESS_KEY = secrets.token_bytes(32)
+
+
+def _turn_key() -> bytes:
+    """Kunci HMAC giliran model. Diturunkan dari rahasia server (sama di semua instance Vercel);
+    tanpa rahasia apa pun, kunci acak per proses (riwayat lama lalu dianggap tidak bertanda)."""
+    from pipeline.config import settings
+
+    base = settings.gemini_api_key or settings.api_key
+    return hashlib.sha256(b"siaga-nusa/chat-turn|" + base.encode()).digest() if base else _PROCESS_KEY
+
+
+def sign_turn(text: str) -> str:
+    return hmac.new(_turn_key(), (text or "").encode(), hashlib.sha256).hexdigest()
+
+
+def verify_turn(text: str, sig: str | None) -> bool:
+    return bool(sig) and hmac.compare_digest(sign_turn(text), sig)
+
+
+def clean_history(history: list[dict] | None) -> tuple[list[dict], InputCheck, int]:
+    """Riwayat dari klien → (riwayat aman, hasil cek, jumlah giliran model yang dibuang).
+
+    Giliran user yang berisi pola injeksi membuat seluruh pertanyaan ditolak. Giliran model tanpa
+    tanda tangan sah dibuang (bisa dipalsukan klien untuk "meminjam mulut" agen)."""
+    kept, dropped = [], 0
+    for h in history or []:
+        if h.get("role") == "user":
+            check = check_input(h.get("text", ""))
+            if not check.ok and check.reason == "injection":
+                return [], check, dropped
+            kept.append({"role": "user", "text": h.get("text", "")})
+        elif verify_turn(h.get("text", ""), h.get("sig")):
+            kept.append({"role": "model", "text": h["text"]})
+        else:
+            dropped += 1
+    return kept, InputCheck(True), dropped
 
 
 def parse_number(token: str) -> float | None:
@@ -138,7 +192,12 @@ def check_answer(answer: str, tool_results: list[dict], question: str = "") -> A
         around = (answer or "")[max(0, m.start() - 80): m.end() + 80]
         if not _OFFICIAL_CONTEXT.search(around):
             status.append(m.group(0))
-    return AnswerCheck(numbers_ok=not unsupported, unsupported_numbers=sorted(set(unsupported)), status_terms=status)
+    # Label sumber hanya sah kalau ada hasil tool BERHASIL dengan label itu di percakapan ini.
+    have = " ".join(str(r.get("label", "")) for r in tool_results if isinstance(r, dict) and r.get("ok", True))
+    labels = sorted({m.group(1) for m in _LABEL_RE.finditer(answer or "")
+                     if _LABEL_CODE[m.group(1).lower()] not in have}, key=str.lower)
+    return AnswerCheck(numbers_ok=not unsupported, unsupported_numbers=sorted(set(unsupported)), status_terms=status,
+                       unsupported_labels=labels)
 
 
 def dumps(obj) -> str:

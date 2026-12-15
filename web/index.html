@@ -776,7 +776,7 @@ footer { border-top: 1px solid var(--rule); padding-block: 18px 30px; font-size:
     b.push(badge('PetaBencana',r.flood_last_report_at ? `laporan banjir terakhir ${shortDate(r.flood_last_report_at)}` : 'belum ada', ageH(r.flood_last_report_at) > 72 ? 'stale' : ''));
     b.push(!warn ? badge('Peringatan dini BMKG', 'belum ada data', 'off')
       : badge('Peringatan dini BMKG', `${hhmm(warn.last_fetch_at)} · ${warn.n_active_national} aktif se-Indonesia`,
-              warn.stale ? 'stale' : 'official', 'Nowcast BMKG, diperiksa tiap 15 menit'));
+              warn.stale ? 'stale' : 'official', 'Nowcast BMKG, diperiksa tiap 30 menit'));
     $('#fresh').innerHTML = `<span class="fresh-label">Data terakhir masuk</span>${b.join('')}`;
   }
 
@@ -1209,7 +1209,7 @@ footer { border-top: 1px solid var(--rule); padding-block: 18px 30px; font-size:
     if (panel.classList.contains('full')) { panel.classList.remove('full'); setFullIcon(); } else closeAsk();
   });
   const askBody = $('#askBody'), askInput = $('#ask'), askSend = $('#askSend');
-  const chatHistory = [];  // [{role: 'user'|'model', text}], dikirim ulang ke /api/chat (maks 8)
+  const chatHistory = [];  // [{role: 'user'|'model', text, sig}], dikirim ulang ke /api/chat (maks 8); sig = tanda tangan server
   const LABEL_CLS = [[/resmi bmkg/i, 't-resmi'], [/panduan/i, 't-resmi'], [/prediksi/i, 't-pred'], [/warga/i, 't-warga'], [/model|open-meteo|glofas/i, 't-model']];
   const labelCls = (t) => (LABEL_CLS.find(([rx]) => rx.test(t)) || [null, 't-model'])[1];
   const TOOL_NAMES = { get_weather_forecast: 'prakiraan kota', get_cities_overview: 'ringkasan 8 kota', get_rain_chance_tomorrow: 'peluang hujan besok (Model A)',
@@ -1244,6 +1244,7 @@ footer { border-top: 1px solid var(--rule); padding-block: 18px 30px; font-size:
     const c = r.checks || {};
     if (c.unsupported_numbers && c.unsupported_numbers.length) html += `<p class="warn">Pemeriksa angka: ${c.unsupported_numbers.map(esc).join(', ')} tidak ditemukan di data yang diambil agen. Periksa ulang di dasbor.</p>`;
     if (c.status_terms && c.status_terms.length) html += `<p class="warn">Status Waspada/Siaga/Awas hanya ditetapkan BMKG atau BPBD, bukan SIAGA NUSA.</p>`;
+    if (c.unsupported_labels && c.unsupported_labels.length) html += `<p class="warn">Pemeriksa sumber: label ${c.unsupported_labels.map(l => '[' + esc(l) + ']').join(', ')} dipakai tanpa data dari sumber itu di langkah agen. Cek langsung di dasbor.</p>`;
     if (r.steps && r.steps.length) {
       html += `<details class="steps"><summary>Lihat langkah agen (${r.steps.length} alat, ${fmt(r.duration_ms / 1000)} detik)</summary><ol>${r.steps.map((s) =>
         `<li class="${s.ok ? '' : 'fail'}"><code>${esc(s.tool)}(${esc(argText(s.args))})</code><span>${s.ok ? esc(TOOL_NAMES[s.tool] || '') + ' · ' : 'gagal · '}${s.ms} ms</span></li>`).join('')}</ol></details>`;
@@ -1270,7 +1271,7 @@ footer { border-top: 1px solid var(--rule); padding-block: 18px 30px; font-size:
         box.innerHTML = `<span class="who">SIAGA NUSA</span><p class="decline">${esc(d)}</p>`;
       } else {
         renderAnswer(box, body);
-        if (body.status === 'ok' || body.status === 'cached') chatHistory.push({ role: 'user', text }, { role: 'model', text: body.answer });
+        if (body.status === 'ok' || body.status === 'cached') chatHistory.push({ role: 'user', text }, { role: 'model', text: body.answer, sig: body.sig });
       }
     } catch (e) {
       box.innerHTML = `<span class="who">SIAGA NUSA</span><p class="decline">Gagal menghubungi server: ${esc(e.message)}</p>`;

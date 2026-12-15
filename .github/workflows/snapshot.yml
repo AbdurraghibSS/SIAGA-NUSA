@@ -1,5 +1,5 @@
 # Snapshot prakiraan BMKG + Open-Meteo tiap jam: diarsipkan ke branch `data-snapshots` (BMKG tidak
-# punya arsip), lalu dimuat ke Postgres produksi (Supabase) yang dibaca dasbor di Vercel.
+# punya arsip), lalu dimuat ke Postgres produksi (Neon) yang dibaca dasbor di Vercel.
 name: Snapshot prakiraan
 
 on:
@@ -61,7 +61,7 @@ jobs:
           # Snapshot yang berhasil (dan envelope error-nya) tetap tersimpan.
           exit $status
 
-      # Muat 2 hari terakhir snapshot ke Supabase (idempotent; ON CONFLICT DO NOTHING).
+      # Muat snapshot 2 hari terakhir yang belum ada di Neon (idempotent).
       - name: Muat ke Postgres produksi
         if: ${{ !cancelled() }}
         env:
