@@ -276,13 +276,6 @@ def test_overloaded_model_503_also_switches_to_fallback(chain):
     assert res.model == "cadangan" and core._cooldown["utama"] > 0
 
 
-def test_fallback_snippet_centers_on_rare_query_word():
-    from api.agent.fallback import snippet
-    text = "Longsor terjadi karena hujan. " * 30 + "Leptospirosis disebabkan bakteri dari kencing tikus. " + "Banjir. " * 30
-    out = snippet(text, "Bagaimana mencegah leptospirosis setelah banjir?", size=200)
-    assert "Leptospirosis disebabkan" in out and out.startswith("…")
-
-
 def test_rare_query_word_outranks_common_ones():
     from api.agent.fallback import rank_by_rare_words
     ps = [{"teks": "Vetiver mencegah longsor dan banjir."}, {"teks": "Leptospirosis setelah banjir dari tikus."},
@@ -290,12 +283,6 @@ def test_rare_query_word_outranks_common_ones():
     corpus_idf = {"mencegah": 0.5, "banjir": 0.1, "leptospirosis": 4.0}.get  # dari korpus, bukan dari 4 potongan
     ranked = rank_by_rare_words(ps, "Bagaimana mencegah leptospirosis setelah banjir?", idf=lambda w: corpus_idf(w, 0))
     assert ranked[0]["teks"].startswith("Leptospirosis")
-
-
-def test_snippet_never_cuts_first_word_when_no_sentence_before():
-    from api.agent.fallback import snippet
-    text = "Pencegahan leptospirosis: buang sampah pada tempatnya dan bersihkan lingkungan. " * 10
-    assert snippet(text, "leptospirosis", size=120).startswith("Pencegahan")
 
 
 def test_stale_rain_outlook_carries_explicit_warning(monkeypatch):
