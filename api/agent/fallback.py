@@ -9,7 +9,7 @@ pencarian panduan tetap jalan karena embedding dihitung lokal (FastEmbed), bukan
 import re
 import time
 
-from api.agent import plain, tools
+from api.agent import guides, plain, tools
 from api.agent.core import AgentResult, Step
 
 NOTES = {
@@ -26,6 +26,26 @@ _RISK = re.compile(r"\b(rawan|(?:ber)?(?:risiko|resiko)(?:nya)?|bahaya|paling)\b
 _TOMORROW = re.compile(r"\bbesok\b", re.I)
 _RAIN = re.compile(r"\b(hujan|cuaca|deras|lebat|gerimis)\b", re.I)
 _REPORTS = re.compile(r"\b(laporan|dilaporkan|kebanjiran|genangan)\b", re.I)
+
+
+_HISTORY = re.compile(r"\b(seminggu|minggu|hari|bulan)\s+(terakhir|lalu|kemarin)\b|\bkemarin\b|\bbelakangan\b|\bterus[- ]?(terusan|menerus)\b", re.I)
+_RIVER = re.compile(r"\b(sungai|debit|ciliwung|cisadane|citarum|winongo|jeneberang|kali\s+(garang|code|surabaya|ciliwung))\b", re.I)
+_RIVER_CITY = {"ciliwung": "jakarta", "cisadane": "bogor", "citarum": "bandung", "garang": "semarang", "kali code": "yogyakarta",
+               "winongo": "yogyakarta", "kali surabaya": "surabaya", "sungai deli": "medan", "jeneberang": "makassar"}
+_ACCURACY = re.compile(r"\b(akurat|akurasi|keakuratan|ketepatan|seberapa (benar|tepat|yakin)|dipercaya|sering (salah|meleset))\b", re.I)
+_TOPIC = re.compile(r"\b(hujan|cuaca|banjir|sungai|gerimis|deras|petir|badai|angin|longsor|bencana)\b", re.I)
+# Kota/daerah yang sering ditanyakan tetapi belum dipantau: lebih baik jujur daripada menampilkan data kota lain.
+_OUTSIDE = re.compile(r"\b(palembang|padang|pekanbaru|jambi|bengkulu|lampung|bandar lampung|banda aceh|aceh|batam|pangkal ?pinang|"
+                      r"tanjung ?pinang|serang|cilegon|tangerang|depok|bekasi|karawang|cirebon|sukabumi|cianjur|garut|tasikmalaya|"
+                      r"tegal|pekalongan|demak|kudus|pati|purwokerto|cilacap|magelang|solo|surakarta|sleman|bantul|klaten|"
+                      r"malang|kediri|madiun|jember|banyuwangi|sidoarjo|gresik|mojokerto|pasuruan|probolinggo|denpasar|bali|"
+                      r"mataram|lombok|kupang|pontianak|palangka ?raya|banjarmasin|balikpapan|samarinda|tarakan|manado|palu|"
+                      r"kendari|gorontalo|mamuju|ambon|ternate|sorong|manokwari|jayapura|papua|binjai)\b", re.I)
+
+
+def _outside(q: str) -> str | None:
+    m = _OUTSIDE.search(q)
+    return " ".join(w.capitalize() for w in m.group(1).split()) if m and _TOPIC.search(q) else None
 
 
 def _find_city(q: str) -> str | None:
@@ -63,22 +83,6 @@ def rank_by_rare_words(passages: list[dict], query: str, idf=None) -> list[dict]
     texts = [p["teks"].lower() for p in passages]
     return [p for _, p in sorted(((-sum(v for w, v in weight.items() if w in t), i), p)
                                  for i, (t, p) in enumerate(zip(texts, passages)))]
-
-
-def snippet(text: str, query: str, size: int = 450) -> str:
-    """Potong `text` di sekitar kata kunci pertanyaan yang paling jarang (paling informatif)
-    yang muncul di teks, bukan sekadar awal potongan."""
-    from pipeline import knowledge
-
-    low = text.lower()
-    found = sorted((-knowledge.idf(w), low.find(w)) for w in keywords(query) if w in low)
-    pos = found[0][1] if found else 0
-    start = max(0, pos - size // 4)
-    if start > 0:  # mulai di awal kalimat kalau dekat, kalau tidak di awal kata
-        dot = low.rfind(". ", 0, start)
-        start = dot + 2 if dot >= 0 and dot > start - 120 else low.rfind(" ", 0, start) + 1
-    cut = text[start:start + size].strip()
-    return ("…" if start > 0 else "") + cut + ("…" if start + size < len(text) else "")
 
 
 def _hm(iso: str | None) -> str:
@@ -143,6 +147,11 @@ def _chance_lines(res: dict) -> list[str]:
     return [*out, note]
 
 
+def _warning_line(res: dict) -> list[str]:
+    s = plain.warning_sentence(res.get("peringatan_bmkg") or [])
+    return [s] if s else []
+
+
 def _weather_lines(res: dict) -> list[str]:
     lines, zone = [], res.get("zona") or "WIB"
     om = res.get("open_meteo_24_jam")
@@ -167,8 +176,24 @@ def answer(question: str, reason: str = "quota") -> AgentResult:
     sources: list[dict] = []
     city = _find_city(question)
     lines: list[str] = []
+    main_topic, term, outside = guides.topic(question), guides.rain_term(question), None if city else _outside(question)
 
-    if _WARN.search(question) and not re.search(r"\b(tas siaga|siaga bencana|siapkan|disiapkan)\b", question, re.I):
+    if main_topic:
+        _call(steps, "search_preparedness_guide", {"query": question})
+        lines.append(guides.render(main_topic))  # tetap tampil walau pencarian gagal
+        sources.append(guides.source(guides.GUIDES[main_topic]))
+    elif term:
+        lines.append(term[0])
+        sources.append(guides.source(term[1]))
+    elif _ACCURACY.search(question):
+        res = _call(steps, "get_prediction_accuracy", {})
+        if res.get("ok"):
+            lines += [f"{res['untuk_warga']} [Prediksi SIAGA NUSA]",
+                      "Jadi, pakai perkiraan kami sebagai tanda untuk bersiap, bukan kepastian. Untuk info resmi, cek BMKG dan BPBD setempat."]
+    elif outside and not _REPORTS.search(question):
+        lines.append(f"Maaf, kami belum memantau {outside}. Saat ini data kami hanya untuk {plain.join(list(tools.CITY_NAMES.values()))}. "
+                     f"Untuk {outside}, cek aplikasi InfoBMKG atau BPBD setempat.")
+    elif _WARN.search(question) and not re.search(r"\b(tas siaga|siaga bencana|siapkan|disiapkan)\b", question, re.I):
         res = _call(steps, "get_official_warnings", {"city": city or "all"})
         if res.get("ok"):
             # Satu peringatan bisa mencakup beberapa kota, dan BMKG bisa menerbitkannya per provinsi: gabungkan.
@@ -184,23 +209,40 @@ def answer(question: str, reason: str = "quota") -> AgentResult:
                 lines += [f"- **Sekitar {plain.join(cities)}**: {event.lower()}, pukul {_hm(start)}–{_hm(end)}. "
                           f"Kecamatan yang disebut: {places}." for (event, start, end, places), cities in list(near.items())[:5]]
             else:
-                where = tools.CITY_NAMES.get(city, "kota pilot") if city else "kota pilot"
+                where = tools.CITY_NAMES.get(city, "kota yang kami pantau") if city else "8 kota yang kami pantau"
                 lines.append(f"[Resmi BMKG] Tidak ada peringatan dini cuaca BMKG yang berlaku di sekitar {where} "
                              f"(dibaca {_date_hm(res['as_of'])}). Itu bukan jaminan aman; pantau aplikasi InfoBMKG.")
     elif _GUIDE.search(question) and not (city and _RAIN.search(question) and not _RISK.search(question)):
         res = _call(steps, "search_preparedness_guide", {"query": question})
         if res.get("ok") and res.get("potongan"):
-            lines.append("Ini kutipan dari panduan resmi:")
-            ranked = rank_by_rare_words(res["potongan"], question)
-            for p in ranked[:2]:
+            # Potongan PDF tanpa LLM bisa menyesatkan (uji: "tanda longsor" → kutipan "Tidak ada tanda-tanda
+            # peringatan"), jadi yang ditunjukkan hanya buku dan halamannya.
+            lines.append("Penjelasan untuk pertanyaan ini membutuhkan asisten AI. Coba tanyakan lagi beberapa menit lagi. "
+                         "Sambil menunggu, Anda bisa membaca panduan resmi berikut [Panduan resmi]:")
+            for p in rank_by_rare_words(res["potongan"], question)[:2]:
                 th = f" {p['tahun']}" if p.get("tahun") else ""
-                lines.append(f"- [Panduan resmi] {snippet(p['teks'], question)} ({p['penerbit']}{th}, hlm. {p['halaman']})")
+                lines.append(f"- {p['judul']} ({p['penerbit']}{th}, hlm. {p['halaman']})")
                 sources.append({"title": p["judul"], "publisher": p["penerbit"], "year": p.get("tahun"),
                                 "pages": str(p["halaman"])})
+            lines.append("Kalau keadaannya darurat, telepon 112.")
+    elif _RIVER.search(question) and not _RISK.search(question):
+        at = next((slug for name, slug in _RIVER_CITY.items() if name in question.lower()), city)
+        if at:
+            res = _call(steps, "get_river_conditions", {"city": at})
+            if res.get("ok") and res.get("untuk_warga"):
+                lines += [f"{res['untuk_warga']} [Data model cuaca]",
+                          "Ini perkiraan derasnya aliran, bukan tinggi air di pintu air. Untuk tinggi air dan statusnya, cek BPBD setempat."]
+        else:
+            lines.append("Sungai di kota mana yang ingin Anda ketahui? Kami memantau sungai di "
+                         f"{plain.join(list(tools.CITY_NAMES.values()))}.")
+    elif city and _HISTORY.search(question) and _RAIN.search(question):
+        res = _call(steps, "get_rain_history", {"city": city, "days": 7})
+        if res.get("ok") and res.get("untuk_warga"):
+            lines.append(f"{res['untuk_warga']} [Data model cuaca]")
     elif _RISK.search(question) or (_REPORTS.search(question) is None and "banjir" in question.lower()):
         res = _call(steps, "get_flood_risk", {"city": city or "all"})
         if res.get("ok"):
-            lines += _risk_lines(res, city)
+            lines += _warning_line(res) + _risk_lines(res, city)
     elif _REPORTS.search(question):
         res = _call(steps, "get_flood_reports", {"days": 7})
         if res.get("ok"):
@@ -215,10 +257,16 @@ def answer(question: str, reason: str = "quota") -> AgentResult:
     elif city:
         res = _call(steps, "get_weather_forecast", {"city": city})
         if res.get("ok"):
-            lines += _weather_lines(res)
+            lines += _warning_line(res) + _weather_lines(res)
+        if _TOMORROW.search(question):
+            res = _call(steps, "get_rain_chance_tomorrow", {})
+            mine = next((c for c in res.get("kota", []) if c["city"] == tools.CITY_NAMES[city]), None)
+            if res.get("ok") and not res["basi"] and mine:
+                lines.append(f"Kemungkinan hujan sedang sampai lebat di {mine['city']} besok: "
+                             f"{plain.chance_words(mine['peluang'], mine['kelas'])}. [Prediksi SIAGA NUSA]")
 
     if not lines:
-        lines = ["Maaf, pertanyaan ini belum bisa kami jawab sekarang. Coba lagi beberapa menit lagi, atau tanyakan "
-                 "cuaca di satu kota, misalnya \"cuaca Bogor\"."]
+        lines = ["Maaf, kami belum bisa menjawab pertanyaan itu sekarang. Kami bisa membantu soal cuaca, hujan, risiko banjir, "
+                 "dan persiapan menghadapi banjir. Coba tanyakan, misalnya, \"cuaca Bogor\" atau \"isi tas siaga\"."]
     return AgentResult(answer="\n".join([NOTES[reason], *lines]), status="fallback", steps=steps, sources=sources,
                        checks=None, model=None, rounds=0, duration_ms=round((time.perf_counter() - t0) * 1000))

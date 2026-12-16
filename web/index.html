@@ -1214,7 +1214,7 @@ footer { border-top: 1px solid var(--rule); padding-block: 18px 30px; font-size:
   const labelCls = (t) => (LABEL_CLS.find(([rx]) => rx.test(t)) || [null, 't-model'])[1];
   const TOOL_NAMES = { get_weather_forecast: 'prakiraan kota', get_cities_overview: 'ringkasan 8 kota', get_rain_chance_tomorrow: 'peluang hujan besok (Model A)',
     get_flood_risk: 'indeks risiko banjir', get_river_conditions: 'debit sungai', get_flood_reports: 'laporan warga',
-    get_rain_history: 'riwayat hujan', search_preparedness_guide: 'panduan resmi' };
+    get_rain_history: 'riwayat hujan', get_official_warnings: 'peringatan BMKG', get_prediction_accuracy: 'ketepatan prediksi', search_preparedness_guide: 'panduan resmi' };
   // Markdown sederhana dari jawaban agen: paragraf, daftar "- ", **tebal**, dan [Label] → tag sumber.
   function inline(t) {
     return esc(t).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')

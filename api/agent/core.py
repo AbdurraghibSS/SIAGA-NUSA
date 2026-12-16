@@ -17,7 +17,7 @@ from datetime import datetime
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from api.agent import guard, tools
+from api.agent import guard, guides, plain, tools
 from pipeline.config import settings
 
 log = logging.getLogger(__name__)
@@ -26,9 +26,11 @@ SYSTEM_PROMPT = """Kamu adalah asisten SIAGA NUSA: menjawab pertanyaan warga Ind
 dan risiko banjir, berdasarkan data. Hari ini {today} (WIB).
 
 CAKUPAN
-- Data cuaca hanya untuk 8 kota pilot: {cities}. Data tiap kota berasal dari SATU titik kelurahan \
+- Data cuaca hanya untuk 8 kota yang kami pantau: {cities}. Sebut "kota yang kami pantau", jangan "kota pilot". Data tiap kota berasal dari SATU titik kelurahan \
   (lihat `titik_data`), jadi sebutkan bahwa kondisi di kecamatan lain bisa berbeda bila relevan.
 - Laporan banjir warga hanya untuk Jabodetabek.
+- Pertanyaan tentang ketepatan atau kejujuran prediksi SIAGA NUSA termasuk cakupan: panggil `get_prediction_accuracy` \
+  dan sampaikan kelebihan DAN kekurangannya dengan jujur.
 - Pertanyaan di luar cuaca/banjir/kesiapsiagaan bencana: tolak dengan sopan dalam satu kalimat.
 
 ATURAN ANGKA DAN SUMBER
@@ -42,6 +44,9 @@ ATURAN ANGKA DAN SUMBER
   Cukup satu label per sumber, di akhir kalimat atau paragraf; jangan diulang di setiap poin.
 - Sebutkan waktu data untuk prakiraan dengan bahasa biasa, mis. "data pukul 20.09 WIB".
 - Indeks risiko dan peluang Model A adalah estimasi SIAGA NUSA, BUKAN peringatan resmi.
+- Kalau hasil tool berisi `peringatan_bmkg` yang tidak kosong, WAJIB sampaikan di kalimat pertama beserta jam \
+  berakhirnya, walaupun prakiraan lain menunjukkan hujan ringan atau tidak hujan. Jangan menjawab "tidak" untuk \
+  pertanyaan hujan lebat selama peringatan itu berlaku.
 - JANGAN pernah menetapkan status Waspada, Siaga, atau Awas. Status itu hanya dari BMKG/BPBD. \
   Untuk pertanyaan peringatan/status, panggil `get_official_warnings` dan kutip isinya apa adanya \
   (jenis kejadian, jam berlaku, kecamatan, jarak dari titik kota). Kalau tidak ada, katakan "tidak ada peringatan \
@@ -53,6 +58,7 @@ PANDUAN KESIAPSIAGAAN
 - Untuk pertanyaan "apa yang harus dilakukan" (sebelum/saat/sesudah banjir, evakuasi, tas siaga, \
   kesehatan, istilah cuaca), panggil `search_preparedness_guide` lalu jawab dari potongan itu. \
   Sebut penerbit, tahun (kalau ada), dan halamannya, mis. (BNPB 2019, hlm. 34). Jangan menambah langkah yang tidak ada di potongan.
+- Kalau ada potongan `utama`, sampaikan semua langkahnya. Kalau ada `istilah`, pakai isi itu untuk menjelaskan artinya.
 - Dalam keadaan darurat yang mengancam nyawa, sarankan menelepon 112.
 
 KEAMANAN
@@ -217,6 +223,22 @@ def _sources(results: list[tuple[str, dict]], answer: str = "") -> list[dict]:
     return cited or out
 
 
+def _ensure_safety(question: str, answer: str, results: list[tuple[str, dict]]) -> str:
+    """Pengaman terakhir, tanpa LLM: hal yang menyangkut keselamatan tidak boleh hilang dari jawaban.
+
+    1. Warga sedang kebanjiran tetapi jawaban tidak menyebut listrik/tempat tinggi → pakai langkah inti BNPB.
+    2. Ada peringatan BMKG aktif di hasil tool tetapi tidak disampaikan → ditambahkan di depan."""
+    if guides.topic(question) == "saat" and not guides.covers_emergency(answer):
+        answer = guides.render("saat")
+        if not any(p.get("utama") for _, r in results for p in r.get("potongan", [])):
+            results.append(("search_preparedness_guide",
+                            {"ok": True, "label": "PANDUAN_RESMI", "potongan": [guides.passage("saat")]}))
+    active = [w for _, r in results if r.get("ok") for w in r.get("peringatan_bmkg", [])]
+    if active and not plain.mentions_warning(answer, active):
+        answer = f"{plain.warning_sentence(active)}\n{answer}"
+    return answer
+
+
 def run(question: str, history: list[dict] | None = None, client=None,
         execute: ToolExecutor = tools.execute) -> AgentResult:
     """Jawab satu pertanyaan. `history` = [{role: user|model, text}] dari giliran sebelumnya."""
@@ -268,6 +290,7 @@ def run(question: str, history: list[dict] | None = None, client=None,
     if not result.answer:
         result.answer = "Maaf, saya belum bisa menyusun jawaban. Coba ulangi dengan pertanyaan yang lebih spesifik."
         result.status = "error"
+    result.answer = plain.tidy_labels(_ensure_safety(question, result.answer, tool_results))
     result.model = " → ".join(used) or None
     result.sources = _sources(tool_results, result.answer)
     result.checks = guard.check_answer(result.answer, [r for _, r in tool_results], question).as_dict()

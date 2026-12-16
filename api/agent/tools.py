@@ -15,7 +15,7 @@ import re
 import time
 from typing import Any, Callable
 
-from api.agent import plain
+from api.agent import guides, plain
 from pipeline.locations import PILOT_LOCATIONS
 
 CITY_SLUGS = [loc.slug for loc in PILOT_LOCATIONS]
@@ -45,8 +45,8 @@ def city_slug(value: Any) -> str:
     for k, name in CITY_NAMES.items():  # "jakarta selatan" → jakarta, dengan catatan titik data
         if s.startswith(name.lower()):
             return k
-    raise ToolError(f"Kota '{value}' belum termasuk lokasi pilot",
-                    "Lokasi pilot: " + ", ".join(CITY_NAMES.values()) + ". Sampaikan ke pengguna bahwa kota lain belum dicakup.")
+    raise ToolError(f"Kota '{value}' belum kami pantau",
+                    "Kota yang dipantau: " + ", ".join(CITY_NAMES.values()) + ". Sampaikan ke pengguna bahwa kota lain belum dicakup.")
 
 
 def _int(value: Any, lo: int, hi: int, name: str, default: int) -> int:
@@ -62,6 +62,33 @@ def _int(value: Any, lo: int, hi: int, name: str, default: int) -> int:
 # ---------------------------------------------------------------------------
 # Implementasi tool (impor api.main di dalam fungsi untuk menghindari impor melingkar)
 # ---------------------------------------------------------------------------
+def _active_warnings(slugs: list[str] | None = None) -> dict:
+    """Peringatan BMKG yang masih berlaku, ringkas, untuk ditempel ke hasil cuaca/risiko.
+
+    Ditempel otomatis karena LLM tidak selalu memanggil `get_official_warnings`: uji 16 Des 2026, "Jakarta hujan
+    lebat nggak?" dijawab "tidak" saat peringatan hujan lebat masih berlaku. Gagal dibaca → dinyatakan tidak diketahui."""
+    from datetime import datetime, timezone
+
+    from api import main
+
+    try:
+        w = main.warnings()
+        now = datetime.now(timezone.utc)
+        items = [{"kota": c.city, "kejadian": a.event, "berlaku_sampai": a.expires_at}
+                 for c in w.cities if slugs is None or c.slug in slugs
+                 for a in c.alerts if a.expires_at and datetime.fromisoformat(a.expires_at) > now]
+        items = list({tuple(i.values()): i for i in items}.values())
+    except Exception:
+        return {"peringatan_bmkg": [], "peringatan_dicek": None,
+                "catatan_peringatan": "Daftar peringatan BMKG gagal dibaca; jangan menyatakan tidak ada peringatan."}
+    out: dict = {"peringatan_bmkg": items, "peringatan_dicek": w.last_fetch_at}
+    if items:
+        out["catatan_peringatan"] = "WAJIB disampaikan di awal jawaban, beserta jam berakhirnya."
+    elif w.stale:
+        out["catatan_peringatan"] = "Daftar peringatan BMKG sudah lama tidak diperbarui; jangan menyatakan tidak ada peringatan."
+    return out
+
+
 def get_weather_forecast(city: str) -> dict:
     from api import main
 
@@ -84,17 +111,17 @@ def get_weather_forecast(city: str) -> dict:
         }
     if len(out) == 4:
         raise ToolError(f"Belum ada data prakiraan untuk {f.city}", "Sampaikan bahwa data prakiraan belum tersedia")
-    return out
+    return out | _active_warnings([slug])
 
 
 def get_cities_overview() -> dict:
     from api import main
 
     rows = main.cities()
-    return {"label": "DATA_MODEL_CUACA", "sumber": "Open-Meteo run terbaru, total 24 jam ke depan",
+    return {"label": "DATA_MODEL_CUACA + RESMI_BMKG", "sumber": "Open-Meteo run terbaru, total 24 jam ke depan",
             "kota": [{"city": c.city, "slug": c.slug, "as_of": c.issued_at, "total_24_jam_mm": c.total_24h_mm,
                       "kategori_bmkg_harian": c.category, "puncak_jam": c.peak_at, "puncak_mm": c.peak_mm}
-                     for c in rows]}
+                     for c in rows]} | _active_warnings()
 
 
 def get_rain_chance_tomorrow() -> dict:
@@ -123,7 +150,7 @@ def get_flood_risk(city: str | None = None) -> dict:
     if city and str(city).lower() not in ("all", "semua"):
         slug = city_slug(city)
         rows = [c for c in rows if c.slug == slug]
-    out = {"label": "PREDIKSI_SIAGA_NUSA", "as_of": r.computed_at,
+    out = {"label": "PREDIKSI_SIAGA_NUSA + RESMI_BMKG", "as_of": r.computed_at,
             "arti": "indeks 0–100 rule-based untuk KONDISI SAAT INI (hujan 72 jam terakhir + prakiraan 24 jam ke depan + debit hari ini–besok); bukan peringatan resmi; Rendah/Sedang/Tinggi",
             "kota": [{"city": c.city, "skor": c.score, "level": c.level, "metode": c.method_version,
                       "komponen": [{"nama": k.label, "sumber": k.source, "tersedia": k.available,
@@ -137,7 +164,7 @@ def get_flood_risk(city: str | None = None) -> dict:
         if len(rows) > 1:  # 8 kota sekaligus harus muat di MAX_RESULT_CHARS; rincian penuh saat satu kota
             c["komponen"] = [{"nama": x["nama"], "skor_0_1": round(x["skor_0_1"], 2)}
                              for x in c["komponen"] if x["skor_0_1"] is not None]
-    return out
+    return out | _active_warnings([c.slug for c in rows])
 
 
 def get_river_conditions(city: str) -> dict:
@@ -147,7 +174,11 @@ def get_river_conditions(city: str) -> dict:
     r = main.river(slug, days=14)
     obs = [d for d in r.days if not d.is_forecast]
     fc = [d for d in r.days if d.is_forecast]
+    now = fc[0].discharge_m3s if fc else (obs[-1].discharge_m3s if obs else None)
+    ahead = [{"tanggal": d.date, "debit_m3s": d.discharge_m3s} for d in fc[1:4]]
     return {"label": "DATA_MODEL_CUACA", "sumber": "GloFAS (model hidrologi Copernicus)", "city": r.city,
+            "untuk_warga": plain.river_sentence(r.river, now, r.month_p50_m3s, r.month_p90_m3s, ahead),
+            "arti": "derasnya aliran menurut model, BUKAN tinggi muka air dan bukan pengukuran di pintu air",
             "sungai": r.river, "keyakinan_titik": r.confidence, "catatan": r.note,
             "median_bulan_ini_m3s": r.month_p50_m3s, "p90_bulan_ini_m3s": r.month_p90_m3s,
             "terakhir": {"tanggal": obs[-1].date, "debit_m3s": obs[-1].discharge_m3s} if obs else None,
@@ -181,9 +212,30 @@ def get_rain_history(city: str, days: int | None = 7) -> dict:
     slug = city_slug(city)
     n = _int(days, 1, 30, "days", 7)
     h = main.history(slug, days=n)
+    days_ = [{"tanggal": d.date, "hujan_mm": d.precip_mm, "akumulasi_3_hari_mm": d.precip_3d_mm,
+              "kategori": d.category} for d in h.days]
     return {"label": "DATA_MODEL_CUACA", "sumber": "ERA5 reanalysis (tertinggal ±5 hari)", "city": h.city,
-            "hari": [{"tanggal": d.date, "hujan_mm": d.precip_mm, "akumulasi_3_hari_mm": d.precip_3d_mm,
-                      "kategori": d.category} for d in h.days]}
+            "untuk_warga": plain.rain_history_sentence(h.city, days_), "hari": days_}
+
+
+def get_prediction_accuracy() -> dict:
+    from api import main
+    from api.agent import accuracy
+
+    version = str(main.rain_outlook().model_version or "")
+    test = accuracy.TEST_RESULTS.get(version)
+    if not test:
+        raise ToolError("Hasil uji untuk model yang sedang dipakai belum dicatat", "Katakan hasil ujinya belum tersedia")
+    out = {"label": "PREDIKSI_SIAGA_NUSA", "untuk_warga": accuracy.sentence(test),
+           "uji": {**test, "arti": "kejadian = kota-hari dengan hujan sedang sampai lebat (≥20 mm) di 8 kota"},
+           "batasan": "Pembandingnya data hujan ERA5 (perkiraan, bukan alat ukur di tiap kota). Indeks risiko banjir "
+                      "BELUM bisa dinilai per hari dengan cara ini; jangan memberi angka ketepatan untuk risiko banjir."}
+    try:
+        out["sejak_dipakai"] = accuracy.live(main.engine, version) | {
+            "catatan": "Jumlahnya masih sedikit; jangan dipakai sebagai kesimpulan."}
+    except Exception:  # angka uji tetap bisa disampaikan walau tabel prediksi tidak terbaca
+        pass
+    return out
 
 
 def get_official_warnings(city: str | None = None, kecamatan: str | None = None) -> dict:
@@ -234,8 +286,19 @@ def search_preparedness_guide(query: str) -> dict:
     q = str(query or "").strip()[:200]
     if len(q) < 3:
         raise ToolError("query terlalu pendek", "Tulis topik, mis. 'yang dilakukan saat banjir'")
-    hits = knowledge.search(q, k=4)
-    return {"label": "PANDUAN_RESMI", "potongan": [{
+    main_topic, term = guides.topic(q), guides.rain_term(q)
+    try:
+        hits = knowledge.search(q, k=3 if main_topic else 4)
+    except Exception:
+        if not (main_topic or term):
+            raise
+        hits = []  # Qdrant mati: panduan inti tetap harus sampai ke warga
+    first = [guides.passage(main_topic)] if main_topic else []
+    extra = {"catatan": "Potongan `utama` adalah langkah inti. Sampaikan SEMUA langkahnya; potongan lain hanya pelengkap."} \
+        if main_topic else {}
+    if term:
+        extra["istilah"] = term[0]
+    return {"label": "PANDUAN_RESMI", **extra, "potongan": first + [{
         "judul": h["title"], "penerbit": h["publisher"], "tahun": h["year"],
         "halaman": h["page"] if h["page"] == h["page_end"] else f"{h['page']}–{h['page_end']}",
         "skor": h["score"], "teks": h["text"][:1100]} for h in hits]}
@@ -248,7 +311,7 @@ _CITY = {"type": "string", "enum": CITY_SLUGS, "description": "Slug kota pilot"}
 
 DECLARATIONS: list[dict] = [
     {"name": "get_weather_forecast",
-     "description": "Prakiraan hujan 24 jam ke depan untuk SATU kota: total & puncak dari Open-Meteo (data model) "
+     "description": "Prakiraan hujan 24 jam ke depan untuk SATU kota, beserta peringatan BMKG yang masih berlaku: total & puncak dari Open-Meteo (data model) "
                     "dan prakiraan resmi BMKG per 3 jam (cuaca, hujan, suhu). Pakai untuk 'nanti malam hujan?', "
                     "'cuaca besok pagi di X'.",
      "parameters": {"type": "object", "properties": {"city": _CITY}, "required": ["city"]}},
@@ -287,6 +350,10 @@ DECLARATIONS: list[dict] = [
      "parameters": {"type": "object", "properties": {
          "city": {"type": "string", "enum": [*CITY_SLUGS, "all"], "description": "Slug kota, atau 'all'"},
          "kecamatan": {"type": "string", "description": "Opsional: nama kecamatan untuk dicek, mis. 'Cipondoh'"}}}},
+    {"name": "get_prediction_accuracy",
+     "description": "Seberapa tepat perkiraan hujan SIAGA NUSA menurut hasil uji. Pakai untuk 'seberapa akurat', "
+                    "'bisa dipercaya nggak', 'sering salah nggak'.",
+     "parameters": {"type": "object", "properties": {}}},
     {"name": "search_preparedness_guide",
      "description": "Cari di 10 panduan resmi (BNPB, BMKG, BPBD DKI, Kemenkes, ESDM): apa yang dilakukan sebelum/saat/sesudah "
                     "banjir, tas siaga, evakuasi, kesehatan, arti istilah cuaca. Kutip judul dan halaman.",
@@ -304,6 +371,7 @@ REGISTRY: dict[str, Callable[..., dict]] = {
     "get_flood_reports": get_flood_reports,
     "get_rain_history": get_rain_history,
     "get_official_warnings": get_official_warnings,
+    "get_prediction_accuracy": get_prediction_accuracy,
     "search_preparedness_guide": search_preparedness_guide,
 }
 _ALLOWED_ARGS = {d["name"]: set(d["parameters"]["properties"]) for d in DECLARATIONS}

@@ -122,7 +122,7 @@ flowchart LR
     MLF -->|job predict 05.30| SCH
     WEB[nginx<br/>dasbor web] --> API[FastAPI]
     API --> PG
-    API --> AG[Agen Gemini<br/>9 tool read-only]
+    API --> AG[Agen Gemini<br/>10 tool read-only]
     AG -->|tool data| PG
     AG -->|search_preparedness_guide| QD
     U((Warga)) --> WEB
@@ -230,12 +230,13 @@ Semua job idempotent (`ON CONFLICT`), dan setiap eksekusi tercatat di `ingest_ru
 *All jobs are idempotent (`ON CONFLICT`), and every run is logged in `ingest_runs` for the Status page.*
 
 📄 Penjelasan lengkap · *Full walkthrough*: [`docs/data-processing.md`](docs/data-processing.md)<br>
-🔢 Dasar setiap ambang & bobot · *Where every threshold and weight comes from*: [`docs/dasar-angka.md`](docs/dasar-angka.md)
+🔢 Dasar setiap ambang & bobot · *Where every threshold and weight comes from*: [`docs/dasar-angka.md`](docs/dasar-angka.md)<br>
+🤖 Cara kerja AI-nya · *How the AI works*: [memilih tool](docs/agen-tool.md) · [RAG panduan resmi](docs/agen-rag.md) · [menjelaskan hasil prediksi](docs/agen-penjelasan-prediksi.md)
 
 ### 💬 Agen Tanya · *Ask agent*
 
-`POST /api/chat` → Gemini (`gemini-3.8-flash`) memilih dari 9 tool read-only, maksimal 5 putaran, lalu menjawab dengan label sumber. Kodenya di [`api/agent/`](api/agent/).<br>
-*Gemini picks from 9 read-only tools (max 5 rounds) and answers with source labels.*
+`POST /api/chat` → Gemini (`gemini-3.8-flash`) memilih dari 10 tool read-only, maksimal 5 putaran, lalu menjawab dengan label sumber. Kodenya di [`api/agent/`](api/agent/).<br>
+*Gemini picks from 10 read-only tools (max 5 rounds) and answers with source labels.*
 
 | Tool | Data |
 |---|---|
@@ -247,9 +248,10 @@ Semua job idempotent (`ON CONFLICT`), dan setiap eksekusi tercatat di `ingest_ru
 | `get_flood_reports` | Laporan warga PetaBencana (Jabodetabek) |
 | `get_rain_history` | Hujan ERA5 yang sudah terjadi |
 | `get_official_warnings` | Peringatan dini cuaca resmi BMKG di sekitar kota, plus cek satu kecamatan (nasional) |
-| `search_preparedness_guide` | RAG: 10 panduan resmi (BNPB, BMKG, BPBD DKI, Kemenkes, ESDM) di Qdrant |
+| `get_prediction_accuracy` | Ketepatan Model A: hasil uji + prediksi yang sudah bisa dicocokkan dengan kenyataan |
+| `search_preparedness_guide` | Langkah inti banjir yang ditulis tetap dari buku saku BNPB ([`guides.py`](api/agent/guides.py)) + RAG: 10 panduan resmi (BNPB, BMKG, BPBD DKI, Kemenkes, ESDM) di Qdrant |
 
-Pengaman · *Guardrails*: pola prompt injection ditolak sebelum memanggil Gemini (termasuk di riwayat percakapan), giliran agen di riwayat wajib bertanda tangan HMAC server (riwayat palsu dibuang), teks warga dibungkus `<data_warga>` dan tanda `< >`-nya dijinakkan, argumen tool divalidasi (kota di luar pilot → error terstruktur), tidak ada tool tulis/SQL bebas, setiap angka di jawaban dicocokkan dengan hasil tool, istilah Waspada/Siaga/Awas ditandai, batas 10 pertanyaan/menit/IP, dan setiap percakapan tercatat di `agent_logs`. Hasil uji serangan sungguhan: [`docs/uji-keamanan.md`](docs/uji-keamanan.md).
+Pengaman · *Guardrails*: pola prompt injection ditolak sebelum memanggil Gemini (termasuk di riwayat percakapan), giliran agen di riwayat wajib bertanda tangan HMAC server (riwayat palsu dibuang), teks warga dibungkus `<data_warga>` dan tanda `< >`-nya dijinakkan, argumen tool divalidasi (kota di luar pilot → error terstruktur), tidak ada tool tulis/SQL bebas, setiap angka di jawaban dicocokkan dengan hasil tool, istilah Waspada/Siaga/Awas ditandai, peringatan BMKG yang masih berlaku selalu ditambahkan ke jawaban cuaca/risiko, jawaban darurat banjir wajib memuat langkah inti BNPB, batas 10 pertanyaan/menit/IP, dan setiap percakapan tercatat di `agent_logs`. Hasil uji serangan sungguhan: [`docs/uji-keamanan.md`](docs/uji-keamanan.md).
 
 Hemat kuota Gemini gratis · *Free-tier quota*: (1) pertanyaan pembuka yang sama dijawab dari cache 10 menit; (2) model kena 429 (kuota) atau 503/504 (server ramai) → model itu diistirahatkan, pindah ke `gemini-3.6-flash` lalu `gemini-3.5-flash-lite`; (3) semua model habis atau kunci kosong → **mode hemat** tanpa LLM ([`api/agent/fallback.py`](api/agent/fallback.py)): maksud pertanyaan dikenali dengan kata kunci, tool yang sama dipanggil, jawaban dari template. Embedding RAG lokal, jadi pencarian panduan tidak pernah memakai kuota.
 
@@ -259,7 +261,7 @@ Hemat kuota Gemini gratis · *Free-tier quota*: (1) pertanyaan pembuka yang sama
 |---|---|
 | Ingestion, cleaning, storage otomatis end-to-end | `scheduler` (15 menit / per jam / harian) + GitHub Actions dipicu pg_cron; job idempotent, tercatat di `ingest_runs` dan halaman Status. [`docs/data-processing.md`](docs/data-processing.md) |
 | Model dilatih, jadi artefak, dievaluasi dengan split yang benar, dipakai app | Split waktu latih/validasi/uji, PR-AUC/F1/Brier + bootstrap. Model A `@champion` dipanggil job `predict` → `/api/rain-outlook`, dasbor, dan tool agen. [`notebooks/04`](notebooks/04_model_a_hujan.ipynb) |
-| Agen memutuskan kapan retrieval, jawaban grounded dengan sumber | Gemini function calling memilih dari 9 tool; RAG hanya salah satu tool. Jawaban membawa label sumber, judul, penerbit, dan halaman panduan |
+| Agen memutuskan kapan retrieval, jawaban grounded dengan sumber | Gemini function calling memilih dari 10 tool; RAG hanya salah satu tool. Jawaban membawa label sumber, judul, penerbit, dan halaman panduan |
 | `docker compose up` dari clean clone | [Dari clean clone](#dari-clean-clone--from-a-clean-clone): tabel, backfill, RAG, dan prediksi terisi sendiri |
 | Live di URL publik | Vercel + Supabase + Qdrant Cloud, lihat [Deploy](#%EF%B8%8F-deploy-gratis-tanpa-kartu-kredit--free-deployment-no-credit-card) |
 | Banyak run MLflow + model terbaik diregistrasi | 16 run di 2 eksperimen, `siaganusa-hujan` v1 `@champion`. [`docs/eksperimen-mlflow.md`](docs/eksperimen-mlflow.md) |
@@ -295,7 +297,7 @@ Proyek ini sedang dikembangkan (30 Oktober – 23 Desember 2026).<br>
 - [x] Prediksi Model A di dasbor: peluang + kelas Rendah/Sedang/Tinggi (job `predict`) · *Model A predictions on the dashboard*
 - [x] Peringatan dini cuaca BMKG (nowcast CAP + PostGIS) di dasbor, peta, dan agen · *BMKG nowcast warnings in dashboard, map, and agent*
 - [ ] Model B (bila lolos *gate*) · *Model B (if it passes the gate)*
-- [x] Agen Gemini + 9 tool + RAG panduan resmi di Qdrant · *Gemini agent + 9 tools + RAG on official guides in Qdrant*
+- [x] Agen Gemini + 10 tool + RAG panduan resmi di Qdrant · *Gemini agent + 10 tools + RAG on official guides in Qdrant*
 - [x] Widget Tanya di dasbor dengan "Lihat langkah agen" · *Ask widget with agent steps*
 - [ ] Laporan situasi otomatis · *Automatic situation report*
 - [x] `docker compose up` dari clean clone tanpa langkah manual · *`docker compose up` from a clean clone, no manual steps*
