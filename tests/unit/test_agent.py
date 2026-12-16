@@ -240,6 +240,7 @@ def test_non_quota_errors_are_not_swallowed(chain):
 @pytest.mark.parametrize("q, tool", [
     ("Apa yang harus disiapkan sebelum banjir?", "search_preparedness_guide"),
     ("Daerah mana yang paling rawan banjir besok?", "get_flood_risk"),
+    ("Kenapa Jakarta berisiko banjir?", "get_flood_risk"),
     ("Nanti malam Jakarta hujan lebat nggak?", "get_weather_forecast"),
     ("Besok hujan deras di mana?", "get_rain_chance_tomorrow"),
     ("Ada laporan genangan minggu ini?", "get_flood_reports"),
@@ -251,7 +252,7 @@ def test_fallback_routes_intent_to_tool(monkeypatch, q, tool):
     called = []
     monkeypatch.setattr(tools, "execute", lambda name, args: (called.append(name), ({"ok": False}, 1.0))[1])
     res = fallback.answer(q)
-    assert called == [tool] and res.status == "fallback" and res.answer.startswith("Mode hemat")
+    assert called == [tool] and res.status == "fallback" and res.answer.startswith("Asisten AI sedang sibuk")
 
 
 def test_guide_result_with_four_long_chunks_fits_without_truncation(monkeypatch):

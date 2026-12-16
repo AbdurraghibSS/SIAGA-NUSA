@@ -15,6 +15,7 @@ import re
 import time
 from typing import Any, Callable
 
+from api.agent import plain
 from pipeline.locations import PILOT_LOCATIONS
 
 CITY_SLUGS = [loc.slug for loc in PILOT_LOCATIONS]
@@ -106,6 +107,7 @@ def get_rain_chance_tomorrow() -> dict:
             "model": f"{r.model_name} v{r.model_version}",
             "arti": "peluang hujan ≥20 mm dalam sehari (00–24 WIB); kelas Rendah <13%, Sedang 13–35%, Tinggi ≥35%",
             "kota": [{"city": c.city, "peluang": c.prob, "peluang_persen": round(c.prob * 100), "kelas": c.level,
+                      "untuk_warga": f"hujan sedang sampai lebat: {plain.chance_words(c.prob, c.level)}",
                       "as_of": c.issued_at} for c in r.cities]}
     if r.stale:
         out["PERHATIAN"] = (f"Prediksi terbaru untuk {r.target_date}, BUKAN untuk besok (job predict belum dijalankan "
@@ -121,13 +123,21 @@ def get_flood_risk(city: str | None = None) -> dict:
     if city and str(city).lower() not in ("all", "semua"):
         slug = city_slug(city)
         rows = [c for c in rows if c.slug == slug]
-    return {"label": "PREDIKSI_SIAGA_NUSA", "as_of": r.computed_at,
+    out = {"label": "PREDIKSI_SIAGA_NUSA", "as_of": r.computed_at,
             "arti": "indeks 0–100 rule-based untuk KONDISI SAAT INI (hujan 72 jam terakhir + prakiraan 24 jam ke depan + debit hari ini–besok); bukan peringatan resmi; Rendah/Sedang/Tinggi",
             "kota": [{"city": c.city, "skor": c.score, "level": c.level, "metode": c.method_version,
                       "komponen": [{"nama": k.label, "sumber": k.source, "tersedia": k.available,
                                     "skor_0_1": k.score, "bobot": k.weight, "rincian": k.detail}
                                    for k in c.components]}
                      for c in rows]}
+    out["kota"].sort(key=lambda c: -1 if c["skor"] is None else c["skor"], reverse=True)  # paling berisiko dulu
+    for c in out["kota"]:
+        c["alasan"] = plain.risk_reasons(c["komponen"])
+        c["untuk_warga"] = plain.risk_sentence(c["city"], c["level"], c["alasan"])
+        if len(rows) > 1:  # 8 kota sekaligus harus muat di MAX_RESULT_CHARS; rincian penuh saat satu kota
+            c["komponen"] = [{"nama": x["nama"], "skor_0_1": round(x["skor_0_1"], 2)}
+                             for x in c["komponen"] if x["skor_0_1"] is not None]
+    return out
 
 
 def get_river_conditions(city: str) -> dict:
@@ -253,7 +263,9 @@ DECLARATIONS: list[dict] = [
     {"name": "get_flood_risk",
      "description": "Indeks risiko banjir SIAGA NUSA (0–100, Rendah/Sedang/Tinggi) beserta komponennya: hujan 72 jam, "
                     "prakiraan 24 jam, debit sungai, riwayat laporan. Menggambarkan kondisi SAAT INI sampai 24 jam ke depan, "
-                    "bukan khusus besok. Estimasi berbasis data, BUKAN peringatan resmi.",
+                    "bukan khusus besok. Estimasi berbasis data, BUKAN peringatan resmi. WAJIB dipakai untuk pertanyaan "
+                    "'daerah mana paling rawan banjir' (termasuk besok): kota sudah diurutkan dari yang paling berisiko, "
+                    "jadi jangan mengganti urutannya dengan jumlah hujan. `rincian` hanya ada kalau meminta satu kota.",
      "parameters": {"type": "object", "properties": {
          "city": {"type": "string", "enum": [*CITY_SLUGS, "all"], "description": "Slug kota, atau 'all' untuk semua"}}}},
     {"name": "get_river_conditions",
